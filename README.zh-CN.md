@@ -21,7 +21,7 @@ Eligo 是一款原生 macOS 菜单栏应用，让你选择用哪个浏览器打�
 - 英文和简体中文界面。
 - 通用设置集中显示路由设置、语言和可选的登录时启动，并提供就绪状态与配置修复入口。
 
-Google Chrome、Zen Browser、Helium 和稳定版 Firefox 的隐私模式已通过实机验证。Brave 和 Microsoft Edge 已声明支持隐私模式，实机验证仍待补充。
+Google Chrome、Brave Browser、Zen Browser、Helium 和稳定版 Firefox 的隐私模式已通过实机验证。Chrome、Brave 和 Helium 还已通过当前 Eligo 应用的冷暖启动及 Cookie 隔离验证。Microsoft Edge 已声明支持隐私模式，实机验证暂缓。
 
 Firefox Nightly 保留普通与隐私模式打开能力，但不纳入正式实机验收范围，也不作稳定性承诺。其他浏览器在专用隐私启动方式得到验证前，仅提供普通模式。
 
@@ -43,6 +43,8 @@ Firefox Nightly 保留普通与隐私模式打开能力，但不纳入正式实�
 | Shift + 1–9、Shift + 0 | 打开对应浏览器的隐私模式目标 |
 | Shift + Return | 打开当前所选浏览器的隐私模式目标 |
 | ⌘Return | 按当前高亮目标预填本站规则 |
+
+隐私模式按钮和快捷键适用于 HTTP 和 HTTPS 链接。本地 HTML 文件（`.html`、`.htm`、`.xhtml`）以普通模式打开。
 
 在法语 AZERTY 等键盘布局上，输入顶排数字需要按 Shift，因此该组合键会请求隐私模式。要使用普通模式，可直接按数字小键盘上的数字，或用 ↑ / ↓ 选中浏览器后按 Return。
 

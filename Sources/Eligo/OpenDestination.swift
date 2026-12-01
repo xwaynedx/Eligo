@@ -3,6 +3,12 @@ import Foundation
 enum OpeningMode: String, Codable, Hashable, Sendable {
     case normal
     case privateBrowsing
+
+    func supports(_ url: URL) -> Bool {
+        guard self == .privateBrowsing else { return true }
+        let scheme = url.scheme?.lowercased()
+        return scheme == "http" || scheme == "https"
+    }
 }
 
 struct OpenDestinationID: Codable, Hashable, Sendable {

@@ -7,12 +7,11 @@ import XCTest
 @MainActor
 final class NSWorkspaceOpenerIntegrationTests: XCTestCase {
     func testColdLaunchForwardsCompleteOrderedArgumentsAndApplicationIdentity() async throws {
-        let fixture = try await makeFixture()
-        let arguments = ["--incognito", "https://fixture.invalid/cold?request=\(UUID().uuidString)"]
+        let fixture = try await makeWorkspaceForwardingFixture()
+        let arguments = ["--incognito", "--", "https://fixture.invalid/cold?request=\(UUID().uuidString)"]
 
-        let (success, application) = try await open(fixture.appURL, arguments: arguments, newInstance: true)
-        XCTAssertTrue(success)
-        let app = try XCTUnwrap(application)
+        let result = try await openWorkspaceFixture(fixture.appURL, arguments: arguments, newInstance: true)
+        let app = try XCTUnwrap(result.get())
         let record = try await fixture.record(for: app)
 
         XCTAssertEqual(record.arguments, arguments, "Cold launch must forward the complete ordered argv")
@@ -25,19 +24,23 @@ final class NSWorkspaceOpenerIntegrationTests: XCTestCase {
     }
 
     func testWarmLaunchCreatesDistinctInstanceReceivingThisRequestsArguments() async throws {
-        let fixture = try await makeFixture()
-        let firstArguments = ["--incognito", "https://fixture.invalid/first?request=\(UUID().uuidString)"]
-        let (firstSuccess, firstApplication) = try await open(fixture.appURL, arguments: firstArguments, newInstance: false)
-        XCTAssertTrue(firstSuccess)
-        let first = try XCTUnwrap(firstApplication)
+        let fixture = try await makeWorkspaceForwardingFixture()
+        let firstArguments = ["--incognito", "--", "https://fixture.invalid/first?request=\(UUID().uuidString)"]
+        let firstResult = try await openWorkspaceFixture(fixture.appURL, arguments: firstArguments, newInstance: false)
+        let first = try XCTUnwrap(firstResult.get())
         let firstRecord = try await fixture.record(for: first)
         XCTAssertEqual(firstRecord.arguments, firstArguments)
         XCTAssertFalse(first.isTerminated)
+        let unbound = LaunchTargetInfo(bundleIdentifier: fixture.bundleIdentifier, isColdLaunch: true, discoveryURL: fixture.appURL)
+        let system = WorkspaceActivationSystem()
+        XCTAssertEqual(system.findApplication(for: unbound, excludingPID: nil)?.processIdentifier, first.processIdentifier)
+        let differentInstall = LaunchTargetInfo(bundleIdentifier: fixture.bundleIdentifier, isColdLaunch: true,
+                                               discoveryURL: fixture.appURL.appendingPathComponent("Other.app"))
+        XCTAssertNil(system.findApplication(for: differentInstall, excludingPID: nil))
 
-        let secondArguments = ["--incognito", "https://fixture.invalid/second?request=\(UUID().uuidString)"]
-        let (secondSuccess, secondApplication) = try await open(fixture.appURL, arguments: secondArguments, newInstance: true)
-        XCTAssertTrue(secondSuccess)
-        let second = try XCTUnwrap(secondApplication)
+        let secondArguments = ["--incognito", "--", "https://fixture.invalid/second?request=\(UUID().uuidString)"]
+        let secondResult = try await openWorkspaceFixture(fixture.appURL, arguments: secondArguments, newInstance: true)
+        let second = try XCTUnwrap(secondResult.get())
         let secondRecord = try await fixture.record(for: second)
 
         XCTAssertNotEqual(second.processIdentifier, first.processIdentifier, "Warm launch must create a new process")
@@ -47,6 +50,7 @@ final class NSWorkspaceOpenerIntegrationTests: XCTestCase {
         XCTAssertEqual(secondRecord.processIdentifier, second.processIdentifier)
         XCTAssertFalse(first.isTerminated)
         XCTAssertFalse(second.isTerminated)
+        XCTAssertNil(system.findApplication(for: unbound, excludingPID: nil))
         workspaceFixtureEvent("warm.observed", [
             "firstPID": first.processIdentifier, "secondPID": second.processIdentifier,
             "firstLaunchID": firstRecord.launchID, "secondLaunchID": secondRecord.launchID,
@@ -54,14 +58,143 @@ final class NSWorkspaceOpenerIntegrationTests: XCTestCase {
         ])
     }
 
+    func testWarmChromiumNilReplyExcludesTheOldInstanceUntilANewProcessRegisters() async throws {
+        for scenario in ["registers", "forwards", "neverRegisters"] {
+            let fixture = try await makeWorkspaceForwardingFixture()
+            let started = try await openWorkspaceFixture(fixture.appURL, arguments: [], newInstance: false)
+            let old = try XCTUnwrap(started.get())
+            _ = try await fixture.record(for: old)
+            let workspace = DeferredNilWorkspace()
+            let browser = Browser(name: "Chromium fixture", bundleIdentifier: "com.google.Chrome", appURL: fixture.appURL, priority: 0)
+            let launcher = BrowserLauncher(workspace: workspace, runningApplications: { _ in [old] })
+            var outcome: LaunchOutcome?
+            launcher.open(URL(string: "https://fixture.invalid/\(scenario)")!, in: OpenDestination(browser: browser, mode: .privateBrowsing)) {
+                outcome = $0
+            }
+            guard case let .accepted(target) = outcome else { return XCTFail("Expected controlled nil acceptance") }
+            XCTAssertEqual(target.excludedDiscoveryPIDs, [old.processIdentifier])
+            // Use the production lookup against real registered processes. Only the
+            // fixture bundle ID substitutes for the installed Chrome bundle ID.
+            let discovery = WorkspaceActivationSystem(runningApplications: { identifier in
+                XCTAssertEqual(identifier, browser.id)
+                return NSRunningApplication.runningApplications(withBundleIdentifier: fixture.bundleIdentifier)
+            })
+            XCTAssertNil(discovery.findApplication(for: target, excludingPID: nil), "A is already visible at the first lookup")
+            let system = RecordingDiscoveryActivationSystem(discovery: discovery)
+            let clock = ActivationTestClock()
+            let activator = NSRunningApplicationActivator(system: system, now: { clock.now }, schedule: clock.schedule)
+            var settlements: [ActivationSettlement] = []
+            activator.activate(target, token: ActivationToken()) { settlements.append($0) }
+            system.events.emit(.activated(bundleIdentifier: browser.id, processIdentifier: old.processIdentifier))
+            clock.advance(to: 0.1)
+            XCTAssertTrue(system.events.yieldedProcessIdentifiers.isEmpty)
+            XCTAssertTrue(settlements.isEmpty, "An old-instance activation must not settle an unidentified new launch")
+
+            if scenario == "neverRegisters" {
+                clock.advance(to: 2.5)
+                XCTAssertEqual(settlements, [.settleTimedOut])
+                XCTAssertTrue(system.events.yieldedProcessIdentifiers.isEmpty)
+            } else {
+                let launched = try await openWorkspaceFixture(fixture.appURL, arguments: workspace.arguments, newInstance: true)
+                let new = try XCTUnwrap(launched.get())
+                let record = try await fixture.record(for: new)
+                XCTAssertEqual(record.arguments, workspace.arguments)
+                XCTAssertNotEqual(new.processIdentifier, old.processIdentifier)
+                XCTAssertEqual(discovery.findApplication(for: target, excludingPID: nil)?.processIdentifier, new.processIdentifier)
+                system.events.emit(.changed)
+                XCTAssertEqual(system.events.yieldedProcessIdentifiers, [new.processIdentifier])
+                system.events.emit(.activated(bundleIdentifier: browser.id, processIdentifier: old.processIdentifier))
+                XCTAssertTrue(settlements.isEmpty)
+                if scenario == "forwards" {
+                    XCTAssertTrue(new.terminate())
+                    let exited = try await waitUntil(timeout: 3) { new.isTerminated }
+                    XCTAssertTrue(exited)
+                    system.events.emit(.terminated(bundleIdentifier: browser.id, processIdentifier: new.processIdentifier))
+                    XCTAssertEqual(system.events.yieldedProcessIdentifiers, [new.processIdentifier, old.processIdentifier])
+                    system.events.emit(.activated(bundleIdentifier: browser.id, processIdentifier: old.processIdentifier))
+                } else {
+                    system.events.emit(.activated(bundleIdentifier: browser.id, processIdentifier: new.processIdentifier))
+                }
+                XCTAssertEqual(settlements, [.activated])
+            }
+            system.events.emit(.activated(bundleIdentifier: browser.id, processIdentifier: old.processIdentifier))
+            clock.advance(to: 20)
+            XCTAssertEqual(settlements.count, 1)
+            XCTAssertEqual(workspace.requests, 1, "Discovery must never issue another URL delivery")
+            XCTAssertFalse(old.isTerminated)
+            workspaceFixtureEvent("nil-identity.checked", ["scenario": scenario, "oldPID": old.processIdentifier,
+                "activationPIDs": system.events.yieldedProcessIdentifiers, "settlement": String(describing: settlements[0]),
+                "nilReplyInjected": true, "requests": workspace.requests])
+        }
+    }
+
+    func testWarmChromiumPrivateForwarderCanExitWithoutFailingTheWindowHost() async throws {
+        let fixture = try await makeWorkspaceForwardingFixture()
+        let started = try await openWorkspaceFixture(fixture.appURL, arguments: [], newInstance: false)
+        let resident = try XCTUnwrap(started.get())
+        _ = try await fixture.record(for: resident)
+        let browser = Browser(name: "Chromium fixture", bundleIdentifier: "com.google.Chrome", appURL: fixture.appURL, priority: 0)
+        let launcher = BrowserLauncher(runningApplications: { _ in [resident] })
+        let url = try XCTUnwrap(URL(string: "https://fixture.invalid/private?request=" + UUID().uuidString))
+        let outcome = await withCheckedContinuation { continuation in
+            launcher.open(url, in: OpenDestination(browser: browser, mode: .privateBrowsing)) { continuation.resume(returning: $0) }
+        }
+        guard case let .accepted(target) = outcome else { return XCTFail("Expected LaunchServices acceptance") }
+        let forwarder = try XCTUnwrap(target.application)
+        XCTAssertNotEqual(forwarder.processIdentifier, resident.processIdentifier)
+        let record = try await fixture.record(for: forwarder)
+        XCTAssertEqual(record.arguments, ["--incognito", "--", url.absoluteString])
+        XCTAssertEqual(target.forwardingRecipients.map(\.processIdentifier), [resident.processIdentifier])
+
+        XCTAssertTrue(forwarder.terminate())
+        let exited = try await waitUntil(timeout: 3) { forwarder.isTerminated }
+        XCTAssertTrue(exited)
+        for exitTime in [1.95, 2.1] {
+            for stateChangedFirst in [true, false] {
+                let system = ControlledActivationSystem()
+                system.application = ControlledActivationApplication(processIdentifier: forwarder.processIdentifier)
+                let clock = ActivationTestClock()
+                let activator = NSRunningApplicationActivator(system: system, now: { clock.now }, schedule: clock.schedule)
+                var results: [ActivationSettlement] = []
+                activator.activate(target, token: ActivationToken()) { results.append($0) }
+                system.emit(.activated(bundleIdentifier: browser.id, processIdentifier: resident.processIdentifier))
+                XCTAssertTrue(results.isEmpty, "The returned PID owns the request until its exit is observed")
+                clock.advance(to: exitTime)
+                system.application?.isTerminated = stateChangedFirst
+                if stateChangedFirst { system.emit(.changed) }
+                system.emit(.terminated(bundleIdentifier: browser.id, processIdentifier: forwarder.processIdentifier))
+                let expected = exitTime < 2 ? [forwarder.processIdentifier, resident.processIdentifier] : [forwarder.processIdentifier]
+                XCTAssertEqual(system.yieldedProcessIdentifiers, expected)
+                XCTAssertTrue(results.isEmpty)
+                if stateChangedFirst {
+                    clock.advance(to: 2.5)
+                    XCTAssertEqual(results, [.settleTimedOut])
+                } else {
+                    system.emit(.activated(bundleIdentifier: browser.id, processIdentifier: resident.processIdentifier))
+                    XCTAssertEqual(results, [.activated])
+                }
+            }
+        }
+        // The recipient can announce activation before Workspace publishes the forwarder's exit notification.
+        let system = ControlledActivationSystem()
+        system.application = ControlledActivationApplication(processIdentifier: forwarder.processIdentifier)
+        let activator = NSRunningApplicationActivator(system: system)
+        var result: ActivationSettlement?
+        activator.activate(target, token: ActivationToken()) { result = $0 }
+        system.application?.isTerminated = true
+        system.emit(.activated(bundleIdentifier: browser.id, processIdentifier: resident.processIdentifier))
+        XCTAssertEqual(result, .activated)
+        XCTAssertEqual(system.yieldedProcessIdentifiers, [forwarder.processIdentifier])
+        XCTAssertFalse(resident.isTerminated)
+    }
+
     func testMissingApplicationReportsFailureWithoutAnApplication() async throws {
         try requireDesktopSession()
         let missing = FileManager.default.temporaryDirectory
             .appendingPathComponent("EligoMissingWorkspaceFixture-\(UUID().uuidString).app")
-        let (success, application) = try await open(missing, arguments: ["--incognito", "https://fixture.invalid/missing"], newInstance: true)
-        XCTAssertFalse(success)
-        XCTAssertNil(application)
-        workspaceFixtureEvent("missing.rejected", ["success": success, "applicationIsNil": application == nil])
+        let result = try await openWorkspaceFixture(missing, arguments: ["--incognito", "--", "https://fixture.invalid/missing"], newInstance: true)
+        guard case let .failure(error) = result else { return XCTFail("Expected LaunchServices rejection") }
+        workspaceFixtureEvent("missing.rejected", ["domain": error.domain, "code": error.code, "success": false, "applicationIsNil": true])
     }
 
     func testExternalToolTimeoutIsBoundedAndReapsProcess() throws {
@@ -80,15 +213,15 @@ final class NSWorkspaceOpenerIntegrationTests: XCTestCase {
     }
 
     func testNormalURLReturnsTheReceivingFixtureProcess() async throws {
-        let fixture = try await makeFixture()
+        let fixture = try await makeWorkspaceForwardingFixture()
         let file = fixture.appURL.appendingPathComponent("Contents/Info.plist")
         let completed = expectation(description: "Normal URL recipient")
         completed.assertForOverFulfill = true
         var recipient: NSRunningApplication?
-        NSWorkspaceOpener().openURLs([file], withApplicationAt: fixture.appURL) { success, application in
+        NSWorkspaceOpener().openURLs([file], withApplicationAt: fixture.appURL) { reply in
             XCTAssertTrue(Thread.isMainThread)
-            XCTAssertTrue(success)
-            recipient = application
+            if case let .success(application) = reply { recipient = application }
+            else { XCTFail("Expected a receiving application") }
             completed.fulfill()
         }
         let wait = await XCTWaiter.fulfillment(of: [completed], timeout: 10)
@@ -109,20 +242,19 @@ final class NSWorkspaceOpenerIntegrationTests: XCTestCase {
         let url = try XCTUnwrap(URL(string: "eligo-fixture-\(identity.lowercased())://missing"))
         let completed = expectation(description: "Real NSWorkspace URL-open failure callback")
         completed.assertForOverFulfill = true
-        var result: Bool?
+        var result: Result<NSRunningApplication?, NSError>?
         var callbackCount = 0
-        NSWorkspaceOpener().openURLs([url], withApplicationAt: missing) { success, application in
-            XCTAssertNil(application)
+        NSWorkspaceOpener().openURLs([url], withApplicationAt: missing) { reply in
             XCTAssertTrue(Thread.isMainThread)
             callbackCount += 1
-            result = success
+            result = reply
             completed.fulfill()
         }
         let wait = await XCTWaiter.fulfillment(of: [completed], timeout: 10)
         XCTAssertEqual(wait, .completed)
         XCTAssertEqual(callbackCount, 1)
-        XCTAssertFalse(try XCTUnwrap(result))
-        workspaceFixtureEvent("missingURLs.rejected", ["success": result == true, "callbackCount": callbackCount])
+        guard case let .failure(error) = try XCTUnwrap(result) else { return XCTFail("Expected URL-open rejection") }
+        workspaceFixtureEvent("missingURLs.rejected", ["success": false, "domain": error.domain, "code": error.code, "callbackCount": callbackCount])
     }
 
     func testRegistryReadbackRejectsUnknownOrIncompleteRecords() throws {
@@ -137,31 +269,69 @@ final class NSWorkspaceOpenerIntegrationTests: XCTestCase {
         XCTAssertThrowsError(try WorkspaceForwardingFixture.registrationPaths(in: incomplete, for: identifier))
     }
 
-    private func requireDesktopSession() throws {
+}
+
+@MainActor
+private final class DeferredNilWorkspace: WorkspaceOpening {
+    var arguments: [String] = []
+    var requests = 0
+    func openURLs(_ urls: [URL], withApplicationAt applicationURL: URL, completion: @escaping WorkspaceCompletion) {
+        XCTFail("Private delivery must not fall back to Normal")
+    }
+    func openApplication(at applicationURL: URL, arguments: [String], createsNewApplicationInstance: Bool,
+                         completion: @escaping WorkspaceCompletion) {
+        XCTAssertTrue(createsNewApplicationInstance)
+        self.arguments = arguments
+        requests += 1
+        completion(.success(nil))
+    }
+}
+
+@MainActor
+private final class RecordingDiscoveryActivationSystem: ApplicationActivationSystem {
+    let discovery: WorkspaceActivationSystem
+    let events = ControlledActivationSystem()
+    var isSourceActive: Bool { events.isSourceActive }
+    init(discovery: WorkspaceActivationSystem) { self.discovery = discovery }
+    func findApplication(for target: LaunchTargetInfo, excludingPID: pid_t?) -> (any ActivationApplication)? {
+        discovery.findApplication(for: target, excludingPID: excludingPID)
+    }
+    func yieldActivation(to application: any ActivationApplication) { events.yieldActivation(to: application) }
+    func observe(_ action: @escaping @MainActor @Sendable (ApplicationActivationEvent) -> Void) -> () -> Void { events.observe(action) }
+}
+
+@MainActor
+extension XCTestCase {
+    fileprivate func requireDesktopSession() throws {
         guard CGSessionCopyCurrentDictionary() != nil else {
             workspaceFixtureEvent("environment.unavailable", ["reason": "No WindowServer session; skip is not desktop acceptance"])
             throw XCTSkip("Real NSWorkspace integration requires a macOS graphical session; not acceptance proof")
         }
     }
 
-    private func makeFixture() async throws -> WorkspaceForwardingFixture {
+    func makeWorkspaceForwardingFixture(showsWindows: Bool = false) async throws -> WorkspaceForwardingFixture {
         try requireDesktopSession()
         let tools = try WorkspaceFixtureTools.discover()
-        let fixture = try await WorkspaceForwardingFixture(tools: tools)
+        let fixture = try await WorkspaceForwardingFixture(tools: tools, showsWindows: showsWindows)
         addTeardownBlock { try await fixture.cleanup() }
         return fixture
     }
 
-    private func open(_ url: URL, arguments: [String], newInstance: Bool) async throws -> (Bool, NSRunningApplication?) {
+    func openWorkspaceFixture(_ url: URL, arguments: [String], newInstance: Bool) async throws -> Result<NSRunningApplication?, NSError> {
         let completed = expectation(description: "Real NSWorkspace callback")
         completed.assertForOverFulfill = true
-        var result: (Bool, NSRunningApplication?)?
+        var result: Result<NSRunningApplication?, NSError>?
         var callbackCount = 0
-        NSWorkspaceOpener().openApplication(at: url, arguments: arguments, createsNewApplicationInstance: newInstance) { success, application in
+        NSWorkspaceOpener().openApplication(at: url, arguments: arguments, createsNewApplicationInstance: newInstance) { reply in
             XCTAssertTrue(Thread.isMainThread, "NSWorkspace callback must reach the main actor")
             callbackCount += 1
-            result = (success, application)
-            workspaceFixtureEvent("callback", ["success": success, "pid": application?.processIdentifier ?? 0, "newInstance": newInstance])
+            result = reply
+            switch reply {
+            case let .success(application):
+                workspaceFixtureEvent("callback", ["success": true, "pid": application?.processIdentifier ?? 0, "newInstance": newInstance])
+            case let .failure(error):
+                workspaceFixtureEvent("callback", ["success": false, "domain": error.domain, "code": error.code, "newInstance": newInstance])
+            }
             completed.fulfill()
         }
         let wait = await XCTWaiter.fulfillment(of: [completed], timeout: 10)
@@ -172,7 +342,7 @@ final class NSWorkspaceOpenerIntegrationTests: XCTestCase {
 }
 
 @MainActor
-private final class WorkspaceForwardingFixture {
+final class WorkspaceForwardingFixture {
     struct Record: Decodable {
         let processIdentifier: pid_t
         let launchID: String
@@ -184,7 +354,7 @@ private final class WorkspaceForwardingFixture {
     let appURL: URL
     private let root: URL
 
-    init(tools: WorkspaceFixtureTools) async throws {
+    fileprivate init(tools: WorkspaceFixtureTools, showsWindows: Bool) async throws {
         let identity = UUID().uuidString.lowercased()
         bundleIdentifier = "test.eligo.nsworkspace.\(identity)"
         let parent = ProcessInfo.processInfo.environment["WORKSPACE_FIXTURE_DIRECTORY"]
@@ -202,7 +372,7 @@ private final class WorkspaceForwardingFixture {
             let plist: [String: Any] = [
                 "CFBundleIdentifier": bundleIdentifier, "CFBundleName": "Workspace Forwarding Fixture",
                 "CFBundlePackageType": "APPL", "CFBundleExecutable": "TestExecutable",
-                "LSUIElement": true, "LSMultipleInstancesProhibited": false, "CFBundleVersion": "1"
+                "LSUIElement": !showsWindows, "LSMultipleInstancesProhibited": false, "CFBundleVersion": "1"
             ]
             let info = contents.appendingPathComponent("Info.plist")
             try PropertyListSerialization.data(fromPropertyList: plist, format: .xml, options: 0).write(to: info)
@@ -236,9 +406,12 @@ private final class WorkspaceForwardingFixture {
         return try JSONDecoder().decode(Record.self, from: Data(contentsOf: url))
     }
 
-    func receivedURLs(for application: NSRunningApplication) async throws -> [URL] {
+    func receivedURLs(for application: NSRunningApplication, count: Int = 1) async throws -> [URL] {
         let url = root.appendingPathComponent("records/\(application.processIdentifier)-urls.json")
-        guard try await waitUntil(timeout: 5, { FileManager.default.fileExists(atPath: url.path) }) else {
+        guard try await waitUntil(timeout: 5, {
+            guard FileManager.default.fileExists(atPath: url.path) else { return false }
+            return try JSONDecoder().decode([URL].self, from: Data(contentsOf: url)).count >= count
+        }) else {
             throw WorkspaceFixtureError.operation("Fixture did not receive the URL for PID \(application.processIdentifier)")
         }
         return try JSONDecoder().decode([URL].self, from: Data(contentsOf: url))
@@ -405,10 +578,10 @@ private func workspaceProcessGroupExists(_ group: pid_t) -> Bool {
 }
 
 @MainActor
-private func waitUntil(timeout: TimeInterval, _ condition: () -> Bool) async throws -> Bool {
+func waitUntil(timeout: TimeInterval, _ condition: () throws -> Bool) async throws -> Bool {
     let deadline = ContinuousClock.now.advanced(by: .seconds(timeout))
-    while !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
-    return condition()
+    while try !condition(), ContinuousClock.now < deadline { try await Task.sleep(for: .milliseconds(20)) }
+    return try condition()
 }
 
 @MainActor

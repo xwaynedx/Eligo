@@ -1,79 +1,17 @@
 import AppKit
 
-enum ApplicationActivationResult: Equatable {
+enum ActivationSettlement: Sendable, Equatable {
     case activated
-    case timedOut
-    case cancelled
-}
-
-@MainActor
-final class ActivationCancellation {
-    private var action: (() -> Void)?
-    init(_ action: @escaping () -> Void = {}) { self.action = action }
-    func cancel() {
-        let action = action
-        self.action = nil
-        action?()
-    }
-}
-
-/// Coordinates focus handoff with the completion of the current route. Queued
-/// links remain in URLRouter; this holds only its current completion boundary.
-@MainActor
-final class ActivationHandoffGate {
-    private var unsettled: Set<UUID> = []
-    private var continuation: (@MainActor () -> Void)?
-    private var resumeScheduled = false
-    private let resume: @MainActor (@escaping @MainActor () -> Void) -> Void
-
-    init(resume: @escaping @MainActor (@escaping @MainActor () -> Void) -> Void = { action in
-        DispatchQueue.main.async(execute: action)
-    }) {
-        self.resume = resume
-    }
-
-    func begin(_ id: UUID) { unsettled.insert(id) }
-
-    func end(_ id: UUID) {
-        unsettled.remove(id)
-        scheduleResumeIfSafe()
-    }
-
-    func whenSafe(_ continuation: @escaping @MainActor () -> Void) {
-        self.continuation = continuation
-        if !unsettled.isEmpty {
-            AppLog.routing.info("URL queue paused for unresolved browser focus handoff")
-        }
-        scheduleResumeIfSafe()
-    }
-
-    private func scheduleResumeIfSafe() {
-        guard unsettled.isEmpty, continuation != nil, !resumeScheduled else { return }
-        resumeScheduled = true
-        // Unwind the workspace/application notification before activating a new
-        // chooser. Historical window notifications are also checked by identity.
-        resume { [weak self] in
-            guard let self else { return }
-            resumeScheduled = false
-            guard unsettled.isEmpty else { return }
-            let action = continuation
-            continuation = nil
-            action?()
-        }
-    }
+    case targetExitedEarly
+    case settleTimedOut
+    case manuallyReleased
+    case notRequired
 }
 
 @MainActor
 protocol ApplicationActivating: AnyObject {
-    func activate(
-        bundleIdentifier: String,
-        preferredApplication: NSRunningApplication?,
-        mayActivateOnLaunch: Bool,
-        completion: @escaping (ApplicationActivationResult) -> Void
-    ) -> ActivationCancellation
-
-    /// The same component owns activation and the barrier for its OS requests.
-    func whenActivationSettles(_ completion: @escaping @MainActor @Sendable () -> Void)
+    func activate(_ target: LaunchTargetInfo, token: ActivationToken, completion: @escaping (ActivationSettlement) -> Void)
+    func releaseManually(token: ActivationToken)
 }
 
 @MainActor
@@ -89,16 +27,13 @@ extension NSRunningApplication: ActivationApplication {}
 enum ApplicationActivationEvent: Sendable {
     case activated(bundleIdentifier: String?, processIdentifier: pid_t)
     case terminated(bundleIdentifier: String?, processIdentifier: pid_t)
-    case sourceDeactivated
     case changed
 }
 
 @MainActor
 protocol ApplicationActivationSystem: AnyObject {
-    /// Whether Eligo, the app yielding focus, is active. This is independent
-    /// of the incoming link's Link Source.
     var isSourceActive: Bool { get }
-    func findApplication(bundleIdentifier: String, preferredApplication: NSRunningApplication?) -> (any ActivationApplication)?
+    func findApplication(for target: LaunchTargetInfo, excludingPID: pid_t?) -> (any ActivationApplication)?
     func yieldActivation(to application: any ActivationApplication)
     func observe(_ action: @escaping @MainActor @Sendable (ApplicationActivationEvent) -> Void) -> () -> Void
 }
@@ -106,9 +41,25 @@ protocol ApplicationActivationSystem: AnyObject {
 @MainActor
 final class WorkspaceActivationSystem: ApplicationActivationSystem {
     var isSourceActive: Bool { NSApp?.isActive == true }
+    private let runningApplications: (String) -> [NSRunningApplication]
 
-    func findApplication(bundleIdentifier: String, preferredApplication: NSRunningApplication?) -> (any ActivationApplication)? {
-        preferredApplication ?? NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier).first
+    init(runningApplications: @escaping (String) -> [NSRunningApplication] = NSRunningApplication.runningApplications(withBundleIdentifier:)) {
+        self.runningApplications = runningApplications
+    }
+
+    func findApplication(for target: LaunchTargetInfo, excludingPID: pid_t?) -> (any ActivationApplication)? {
+        if excludingPID == nil {
+            if let application = target.application { return application }
+            if let pid = target.pid { return NSRunningApplication(processIdentifier: pid) }
+        }
+        let live = runningApplications(target.bundleIdentifier)
+            .filter { !$0.isTerminated && $0.processIdentifier != excludingPID }
+        if excludingPID != nil { return live.first(where: \.isActive) ?? live.first }
+        let candidates = live.filter {
+            !target.excludedDiscoveryPIDs.contains($0.processIdentifier)
+                && (target.discoveryURL == nil || $0.bundleURL?.resolvingSymlinksInPath() == target.discoveryURL)
+        }
+        return candidates.count == 1 ? candidates[0] : nil
     }
 
     func yieldActivation(to application: any ActivationApplication) {
@@ -136,8 +87,8 @@ final class WorkspaceActivationSystem: ApplicationActivationSystem {
         let launched = workspace.addObserver(forName: NSWorkspace.didLaunchApplicationNotification, object: nil, queue: .main) { _ in
             MainActor.assumeIsolated { action(.changed) }
         }
-        let resigned = NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification, object: nil, queue: .main) { _ in
-            MainActor.assumeIsolated { action(.sourceDeactivated) }
+        let resigned = NotificationCenter.default.addObserver(forName: NSApplication.didResignActiveNotification, object: NSApp, queue: .main) { _ in
+            MainActor.assumeIsolated { action(.changed) }
         }
         return {
             [activated, terminated, launched].forEach { workspace.removeObserver($0) }
@@ -146,230 +97,164 @@ final class WorkspaceActivationSystem: ApplicationActivationSystem {
     }
 }
 
-/// Retry discovery/refused requests for at most two seconds. Once AppKit accepts
-/// a request, never send another: acceptance is not an acknowledgement of focus.
-/// A timeout/cancel completes the launch lifecycle, but an unresolved system
-/// request keeps the presentation barrier closed until an actual handoff/exit.
 @MainActor
 final class NSRunningApplicationActivator: ApplicationActivating {
     private let system: any ApplicationActivationSystem
-    private let gate: ActivationHandoffGate
     private let now: @MainActor () -> TimeInterval
-    private let schedule: @MainActor (TimeInterval, @escaping @MainActor () -> Void) -> () -> Void
-    private var requests: [UUID: Request] = [:]
+    private let schedule: RoutingSchedule
+    private let retryWindow: TimeInterval
+    private let warmCeiling: TimeInterval
+    private let coldCeiling: TimeInterval
+    private var pending: [ActivationToken: Request] = [:]
 
-    init(
-        system: any ApplicationActivationSystem = WorkspaceActivationSystem(),
-        gate: ActivationHandoffGate = ActivationHandoffGate(),
-        now: @escaping @MainActor () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
-        schedule: @escaping @MainActor (TimeInterval, @escaping @MainActor () -> Void) -> () -> Void = { delay, action in
-            let item = DispatchWorkItem { MainActor.assumeIsolated { action() } }
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
-            return { item.cancel() }
-        }
-    ) {
+    init(system: any ApplicationActivationSystem = WorkspaceActivationSystem(),
+         now: @escaping @MainActor () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
+         schedule: @escaping RoutingSchedule = scheduleRoutingDeadline,
+         retryWindow: TimeInterval = 2, warmCeiling: TimeInterval = 2.5, coldCeiling: TimeInterval = 5) {
         self.system = system
-        self.gate = gate
         self.now = now
         self.schedule = schedule
+        self.retryWindow = retryWindow
+        self.warmCeiling = warmCeiling
+        self.coldCeiling = coldCeiling
     }
 
-    func whenActivationSettles(_ completion: @escaping @MainActor @Sendable () -> Void) {
-        gate.whenSafe(completion)
+    func activate(_ target: LaunchTargetInfo, token: ActivationToken, completion: @escaping (ActivationSettlement) -> Void) {
+        let request = Request(system: system, target: target, now: now, retryUntil: now() + retryWindow) { [weak self] result in
+            self?.pending[token] = nil
+            AppLog.routing.info("Browser activation settled: \(token.value, privacy: .public), result \(String(describing: result), privacy: .public)")
+            completion(result)
+        }
+        pending[token] = request
+        request.start(schedule: schedule, retryWindow: retryWindow, ceiling: target.isColdLaunch ? coldCeiling : warmCeiling)
     }
 
-    func activate(
-        bundleIdentifier: String,
-        preferredApplication: NSRunningApplication?,
-        mayActivateOnLaunch: Bool,
-        completion: @escaping (ApplicationActivationResult) -> Void
-    ) -> ActivationCancellation {
-        let id = UUID()
-        let request = Request(
-            id: id, system: system, bundleIdentifier: bundleIdentifier, preferredApplication: preferredApplication,
-            mayActivateOnLaunch: mayActivateOnLaunch, now: now, schedule: schedule,
-            completion: completion,
-            onSettled: { [weak self, gate] in
-                self?.requests[id] = nil
-                AppLog.routing.info("Browser focus handoff settled: \(id.uuidString, privacy: .public)")
-                gate.end(id)
-            }
-        )
-        requests[id] = request
-        gate.begin(id)
-        AppLog.routing.info("Browser activation began: \(id.uuidString, privacy: .public) for \(bundleIdentifier, privacy: .public)")
-        request.start()
-        return ActivationCancellation { [weak request] in request?.cancel() }
-    }
+    func releaseManually(token: ActivationToken) { pending[token]?.finish(.manuallyReleased) }
 
     @MainActor
     private final class Request {
-        private static let retryBudget: TimeInterval = 2.0
-        private let id: UUID
-        private let system: any ApplicationActivationSystem
-        private let bundleIdentifier: String
-        private let preferredApplication: NSRunningApplication?
-        private let mayActivateOnLaunch: Bool
-        private let now: @MainActor () -> TimeInterval
-        private let schedule: @MainActor (TimeInterval, @escaping @MainActor () -> Void) -> () -> Void
-        private let startedAt: TimeInterval
-        private let deadline: TimeInterval
-        private var completion: ((ApplicationActivationResult) -> Void)?
-        private var onSettled: (() -> Void)?
-        private var cancelObservation: (() -> Void)?
-        private var timers: [() -> Void] = []
-        private var application: (any ActivationApplication)?
-        private var requestAccepted = false
-        private var activationObserved = false
-        private var activationRequestCount = 0
+        let system: any ApplicationActivationSystem
+        let target: LaunchTargetInfo
+        let now: @MainActor () -> TimeInterval
+        let retryUntil: TimeInterval
+        var completion: ((ActivationSettlement) -> Void)?
+        var stopObserving: (() -> Void)?
+        var retryTimers: [() -> Void] = []
+        var cancelCeiling: (() -> Void)?
+        var application: (any ActivationApplication)?
+        var coldObservation: ColdLaunchProcessObservation?
+        var forwardingRecipients: [NSRunningApplication]
+        var acceptedFocusRequest = false
+        var observedTargetActivation = false
 
-        init(
-            id: UUID, system: any ApplicationActivationSystem, bundleIdentifier: String,
-            preferredApplication: NSRunningApplication?, mayActivateOnLaunch: Bool,
-            now: @escaping @MainActor () -> TimeInterval,
-            schedule: @escaping @MainActor (TimeInterval, @escaping @MainActor () -> Void) -> () -> Void,
-            completion: @escaping (ApplicationActivationResult) -> Void,
-            onSettled: @escaping () -> Void
-        ) {
-            self.id = id
+        init(system: any ApplicationActivationSystem, target: LaunchTargetInfo, now: @escaping @MainActor () -> TimeInterval,
+             retryUntil: TimeInterval, completion: @escaping (ActivationSettlement) -> Void) {
             self.system = system
-            self.bundleIdentifier = bundleIdentifier
-            self.preferredApplication = preferredApplication
-            self.mayActivateOnLaunch = mayActivateOnLaunch
+            self.target = target
             self.now = now
-            self.schedule = schedule
-            let startedAt = now()
-            self.startedAt = startedAt
-            self.deadline = startedAt + Self.retryBudget
+            self.retryUntil = retryUntil
             self.completion = completion
-            self.onSettled = onSettled
+            self.coldObservation = target.coldLaunchObservation
+            self.forwardingRecipients = target.forwardingRecipients
         }
 
-        func start() {
-            cancelObservation = system.observe { [weak self] in self?.observe($0) }
-            logState("started")
-            // Absolute offsets preserve the original retry cadence; the separate
-            // deadline bounds discovery and accepted-but-unacknowledged requests.
-            for offset in [0.1, 0.35, 0.85, 1.85] {
-                timers.append(schedule(offset) { [weak self] in self?.attempt() })
+        func start(schedule: RoutingSchedule, retryWindow: TimeInterval, ceiling: TimeInterval) {
+            let ceilingDeadline = now() + ceiling
+            stopObserving = system.observe { [weak self] event in self?.reconcile(event) }
+            coldObservation?.subscribe { [weak self] record in
+                self?.handleChildExit(record)
+                self?.reconcile(requestFocus: true)
             }
-            timers.append(schedule(max(0, deadline - now())) { [weak self] in
-                self?.resolveAtDeadline()
+            // Recheck in the same main-actor turn as subscription. This also covers children
+            // which exited before LaunchServices ever registered an NSRunningApplication.
+            if let record = coldObservation?.terminationRecord { handleChildExit(record) }
+            reconcile(requestFocus: true)
+            guard completion != nil else { return }
+
+            cancelCeiling = schedule(max(0, ceilingDeadline - now())) { [weak self] in
+                self?.reconcile()
+                self?.finish(.settleTimedOut)
+            }
+            for offset in [0.1, 0.35, 0.85, 1.85] where offset < retryWindow {
+                retryTimers.append(schedule(offset) { [weak self] in self?.reconcile(requestFocus: true) })
+            }
+            retryTimers.append(schedule(retryWindow) { [weak self] in
+                self?.stopRetries()
+                self?.reconcile()
             })
-            attempt()
         }
 
-        private func attempt() {
+        private func reconcile(_ event: ApplicationActivationEvent? = nil, requestFocus: Bool = false) {
             guard completion != nil else { return }
-            if now() >= deadline {
-                resolveAtDeadline()
+            let wasUnbound = application == nil
+            if application == nil { application = system.findApplication(for: target, excludingPID: nil) }
+            let expectedPID = application?.processIdentifier ?? target.pid
+            var shouldRequestFocus = requestFocus || wasUnbound
+            let targetExited: Bool
+            if case let .terminated(_, pid) = event { targetExited = pid == expectedPID }
+            else { targetExited = false }
+            if targetExited || application?.isTerminated == true {
+                // Process supplies the authoritative status for the cold-to-warm IPC race.
+                guard coldObservation == nil else { return }
+                handleWorkspaceExit()
+                guard completion != nil else { return }
+                shouldRequestFocus = true
+            }
+            if case let .activated(_, pid) = event {
+                observedTargetActivation = pid == (application?.processIdentifier ?? target.pid)
+            }
+            if observedTargetActivation || application?.isActive == true {
+                if !system.isSourceActive { finish(.activated) }
                 return
             }
-            discover()
-            if settleIfObserved() { return }
-            guard !requestAccepted, let application, !application.isTerminated else { return }
-            // Regardless of the URL-delivery adapter, explicit focus transfer
-            // supplies Eligo's cooperative yield and identifies Eligo as its source.
+            guard shouldRequestFocus, now() < retryUntil, !acceptedFocusRequest, let application else { return }
             system.yieldActivation(to: application)
-            activationRequestCount += 1
-            requestAccepted = application.activate(from: .current, options: [.activateAllWindows])
-            logState("activationRequested")
-            // Do not interpret a true return as actual focus transfer.
+            acceptedFocusRequest = application.activate(from: .current, options: [.activateAllWindows])
         }
 
-        private func resolveAtDeadline() {
-            guard completion != nil else { return }
-            // A delayed main-queue tick can run after the OS already completed
-            // handoff. Reconcile facts before timing out, without sending work.
-            discover()
-            logState("deadline")
-            if !settleIfObserved() { finish(.timedOut) }
-        }
-
-        private func discover() {
-            if application == nil {
-                application = system.findApplication(bundleIdentifier: bundleIdentifier, preferredApplication: preferredApplication)
-                if application != nil { logState("targetDiscovered") }
-            }
-        }
-
-        private func observe(_ event: ApplicationActivationEvent) {
-            guard onSettled != nil else { return }
-            // Notifications prompt discovery; their bundle identifier alone
-            // cannot identify the process receiving this launch request.
-            discover()
-            switch event {
-            case let .activated(_, pid):
-                guard matches(processIdentifier: pid) else { return }
-                activationObserved = true
-                logState("targetActivationObserved")
-            case let .terminated(_, pid):
-                guard matches(processIdentifier: pid) else { return }
-                logState("targetTerminationObserved")
-                settle()
-                finish(.timedOut)
+        private func handleWorkspaceExit() {
+            let live = forwardingRecipients.filter { !$0.isTerminated }
+            forwardingRecipients.removeAll()
+            guard let recipient = live.first(where: \.isActive) ?? live.first else {
+                finish(.targetExitedEarly)
                 return
-            case .sourceDeactivated:
-                logState("sourceDeactivated")
-            case .changed:
-                break
             }
-            _ = settleIfObserved()
+            application = recipient
+            acceptedFocusRequest = false
+            observedTargetActivation = false
         }
 
-        private func matches(processIdentifier: pid_t) -> Bool {
-            guard let application else { return false }
-            return application.processIdentifier == processIdentifier
-        }
-
-        @discardableResult
-        private func settleIfObserved() -> Bool {
-            if application?.isTerminated == true {
-                settle()
-                finish(.timedOut)
-                return true
+        private func handleChildExit(_ record: ProcessTerminationRecord) {
+            guard completion != nil, let observation = coldObservation else { return }
+            observation.unsubscribe()
+            coldObservation = nil
+            guard record.reason == .exit, record.status == 0,
+                  let survivor = system.findApplication(for: target, excludingPID: target.pid),
+                  !survivor.isTerminated else {
+                finish(.targetExitedEarly)
+                return
             }
-            if application?.isActive == true { activationObserved = true }
-            guard activationObserved, !system.isSourceActive else { return false }
-            settle()
-            finish(.activated)
-            return true
+            application = survivor
+            acceptedFocusRequest = false
+            observedTargetActivation = false
         }
 
-        func cancel() {
-            logState("cancellationRequested")
-            finish(.cancelled)
-            // Cancellation stops Eligo's work, but observed OS facts can still
-            // resolve its barrier. Preserve the single cancelled completion.
-            guard onSettled != nil else { return }
-            discover()
-            _ = settleIfObserved()
+        private func stopRetries() {
+            retryTimers.forEach { $0() }
+            retryTimers.removeAll()
         }
 
-        private func finish(_ result: ApplicationActivationResult) {
+        func finish(_ result: ActivationSettlement) {
             guard let completion else { return }
             self.completion = nil
-            timers.forEach { $0() }
-            timers.removeAll()
-            // Foreground URL requests and process launches may activate before discovery;
-            // cancellation of our timers cannot cancel that OS/browser work.
-            if !requestAccepted && !mayActivateOnLaunch { settle() }
-            let elapsed = now() - startedAt
-            AppLog.routing.info("Browser activation finished: \(self.id.uuidString, privacy: .public), result \(String(describing: result), privacy: .public), elapsed \(elapsed, privacy: .public)s, handoffPending \(self.onSettled != nil, privacy: .public)")
+            stopRetries()
+            cancelCeiling?()
+            cancelCeiling = nil
+            stopObserving?()
+            stopObserving = nil
+            coldObservation?.unsubscribe()
+            coldObservation = nil
             completion(result)
-        }
-
-        private func logState(_ phase: String) {
-            AppLog.routing.info("Browser activation state: \(self.id.uuidString, privacy: .public), phase \(phase, privacy: .public), targetPID \(self.application?.processIdentifier ?? -1, privacy: .public), targetActive \(self.application?.isActive == true, privacy: .public), eligoActive \(self.system.isSourceActive, privacy: .public), requestCount \(self.activationRequestCount, privacy: .public), accepted \(self.requestAccepted, privacy: .public), activationObserved \(self.activationObserved, privacy: .public), mayActivateOnLaunch \(self.mayActivateOnLaunch, privacy: .public)")
-        }
-
-        private func settle() {
-            guard let onSettled else { return }
-            logState("settled")
-            self.onSettled = nil
-            cancelObservation?()
-            cancelObservation = nil
-            onSettled()
         }
     }
 }

@@ -93,6 +93,25 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         window.makeKeyAndOrderFront(nil)
     }
 
+    var pendingRuleContext: UserInteractionContext {
+        UserInteractionContext(.ruleEditor, isInFront: { [weak self] in
+            guard let window = self?.window else { return false }
+            return NSApp.isActive && window.isVisible && window.isOnActiveSpace && !window.isMiniaturized && Self.frontmostSheet(in: window).isKeyWindow
+        }, bringToFront: { [weak self] in
+            guard let self, let window else { return }
+            applicationPresentationController.settingsWillShow()
+            window.deminiaturize(nil)
+            window.orderFront(nil)
+            Self.frontmostSheet(in: window).makeKeyAndOrderFront(nil)
+        })
+    }
+
+    private static func frontmostSheet(in window: NSWindow) -> NSWindow {
+        var front = window
+        while let sheet = front.attachedSheet { front = sheet }
+        return front
+    }
+
     func windowWillClose(_ notification: Notification) {
         guard let window = notification.object as? NSWindow else { return }
 

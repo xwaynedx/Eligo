@@ -2,6 +2,17 @@
 
 English | [简体中文](CHANGELOG.zh-CN.md)
 
+## Unreleased
+
+### Changes
+
+- Separate launch delivery from activation: accepted launches stop waiting after 2.5 seconds warm or 5 seconds cold, without resending the link. Failed or uncertain delivery keeps the link in a recovery panel with keyboard navigation, explicit retry, and Copy Link and Open Settings.
+- The status menu shows queued links, returns to the current chooser, recovery panel or rule draft, and allows stopping an activation wait. Passive focus loss preserves pending links and drafts.
+
+### Support scope
+
+- Google Chrome, Brave Browser, Zen Browser, Helium and stable Firefox have real-device Normal and Private verification under ordinary configurations. Chrome, Brave and Helium have also passed cold/warm launches through the current Eligo app and Cookie-isolation checks. Microsoft Edge verification is deferred.
+
 ## 0.2.0 — 2026-11-24
 
 Eligo’s first public release is distributed as source code.

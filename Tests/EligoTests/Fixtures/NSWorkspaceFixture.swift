@@ -5,8 +5,9 @@ struct NSWorkspaceFixture {
     @MainActor
     static func main() {
         let application = NSApplication.shared
-        application.setActivationPolicy(.prohibited)
-        let delegate = FixtureDelegate()
+        let showsWindow = Bundle.main.object(forInfoDictionaryKey: "LSUIElement") as? Bool == false
+        application.setActivationPolicy(showsWindow ? .regular : .prohibited)
+        let delegate = FixtureDelegate(showsWindow: showsWindow)
         application.delegate = delegate
         // A crashed test host must not leave a resident fixture behind.
         DispatchQueue.main.asyncAfter(deadline: .now() + 60) { application.terminate(nil) }
@@ -16,11 +17,26 @@ struct NSWorkspaceFixture {
 
 @MainActor
 private final class FixtureDelegate: NSObject, NSApplicationDelegate {
+    private let window: NSWindow?
+    private var received: [URL] = []
+
+    init(showsWindow: Bool) {
+        window = showsWindow ? NSWindow(contentRect: NSRect(x: 0, y: 0, width: 260, height: 100),
+                                        styleMask: [.titled], backing: .buffered, defer: false) : nil
+        super.init()
+    }
+
     func application(_ application: NSApplication, open urls: [URL]) {
+        if let window {
+            window.title = urls.first?.lastPathComponent ?? ""
+            window.makeKeyAndOrderFront(nil)
+            application.activate(ignoringOtherApps: true)
+        }
+        received.append(contentsOf: urls)
         let file = Bundle.main.bundleURL.deletingLastPathComponent()
             .appendingPathComponent("records/\(ProcessInfo.processInfo.processIdentifier)-urls.json")
         do {
-            try JSONEncoder().encode(urls).write(to: file, options: .atomic)
+            try JSONEncoder().encode(received).write(to: file, options: .atomic)
         } catch {
             FileHandle.standardError.write(Data("Could not record URL delivery: \(error)\n".utf8))
         }

@@ -1,95 +1,88 @@
 import AppKit
 
+typealias WorkspaceCompletion = @MainActor (Result<NSRunningApplication?, NSError>) -> Void
+
 @MainActor
 protocol WorkspaceOpening: AnyObject {
-    func openURLs(_ urls: [URL], withApplicationAt applicationURL: URL, completion: @escaping @MainActor (Bool, NSRunningApplication?) -> Void)
-    func openApplication(
-        at applicationURL: URL,
-        arguments: [String],
-        createsNewApplicationInstance: Bool,
-        completion: @escaping @MainActor (Bool, NSRunningApplication?) -> Void
-    )
+    func openURLs(_ urls: [URL], withApplicationAt applicationURL: URL, completion: @escaping WorkspaceCompletion)
+    func openApplication(at applicationURL: URL, arguments: [String], createsNewApplicationInstance: Bool,
+                         completion: @escaping WorkspaceCompletion)
 }
 
 @MainActor
 protocol GeckoPrivateLaunching: AnyObject {
-    func openPrivateWindow(
-        at applicationURL: URL,
-        bundleIdentifier: String,
-        arguments: [String],
-        completion: @escaping @MainActor (Bool) -> Void
-    )
+    func openPrivateWindow(at applicationURL: URL, bundleIdentifier: String, arguments: [String],
+                           timeout: TimeInterval, completion: @escaping @MainActor (LaunchOutcome) -> Void)
+}
+
+enum ProcessExecutionResult: Equatable {
+    case started(pid: pid_t, observation: ColdLaunchProcessObservation)
+    case terminated(ProcessTerminationRecord)
+    case spawnFailed(errorCode: Int)
+    case timedOut
 }
 
 @MainActor
 protocol ProcessExecuting: AnyObject {
     func run(
-        executableURL: URL,
-        arguments: [String],
-        waitForTermination: Bool,
-        terminationTimeout: TimeInterval?,
-        shouldTerminateOnTimeout: @escaping @MainActor (_ processIdentifier: pid_t) -> Bool,
-        completion: @escaping @MainActor (Bool) -> Void
+        executableURL: URL, arguments: [String], waitForTermination: Bool, terminationTimeout: TimeInterval?,
+        shouldTerminateOnTimeout: @escaping @MainActor (pid_t) -> Bool,
+        completion: @escaping @MainActor (ProcessExecutionResult) -> Void
     )
 }
 
-// LaunchServices 在自己的队列调用系统回调。显式 @Sendable 让回调先接收结果，再交回主 actor。
 @MainActor
 final class NSWorkspaceOpener: WorkspaceOpening {
     typealias OpenURLRequest = @MainActor (
-        [URL], URL, NSWorkspace.OpenConfiguration, @escaping @MainActor (Bool, NSRunningApplication?) -> Void
+        [URL], URL, NSWorkspace.OpenConfiguration, @escaping WorkspaceCompletion
     ) -> Void
-
     private let openURLRequest: OpenURLRequest
 
     init(openURLRequest: @escaping OpenURLRequest = { urls, applicationURL, configuration, completion in
-        NSWorkspace.shared.open(urls, withApplicationAt: applicationURL, configuration: configuration) { @Sendable application, error in
-            Task { @MainActor in completion(error == nil, application) }
-        }
+        NSWorkspace.shared.open(urls, withApplicationAt: applicationURL, configuration: configuration,
+                                completionHandler: workspaceReply(completion))
     }) {
         self.openURLRequest = openURLRequest
     }
 
-    func openURLs(_ urls: [URL], withApplicationAt applicationURL: URL, completion: @escaping @MainActor (Bool, NSRunningApplication?) -> Void) {
+    private static func workspaceReply(_ completion: @escaping WorkspaceCompletion)
+        -> @Sendable (NSRunningApplication?, Error?) -> Void {
+        { application, error in
+            let result: Result<NSRunningApplication?, NSError> = error.map { .failure($0 as NSError) } ?? .success(application)
+            Task { @MainActor in completion(result) }
+        }
+    }
+
+    func openURLs(_ urls: [URL], withApplicationAt applicationURL: URL, completion: @escaping WorkspaceCompletion) {
         let configuration = NSWorkspace.OpenConfiguration()
-        // Firefox interprets a background URL request as a background tab. Bringing
-        // the app forward afterwards cannot select that tab; express the intent here.
+        // Firefox needs foreground URL delivery to select the new tab.
         configuration.activates = true
         configuration.addsToRecentItems = false
         configuration.promptsUserIfNeeded = false
         openURLRequest(urls, applicationURL, configuration, completion)
     }
 
-    func openApplication(
-        at applicationURL: URL,
-        arguments: [String],
-        createsNewApplicationInstance: Bool,
-        completion: @escaping @MainActor (Bool, NSRunningApplication?) -> Void
-    ) {
+    func openApplication(at applicationURL: URL, arguments: [String], createsNewApplicationInstance: Bool,
+                         completion: @escaping WorkspaceCompletion) {
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.activates = false
         configuration.addsToRecentItems = false
         configuration.promptsUserIfNeeded = false
         configuration.arguments = arguments
-        // LaunchServices drops configuration.arguments when it reuses an already-running
-        // instance. Force a new instance so --incognito and the URL reach Chromium.
-        // This stays on NSWorkspace (Keychain-safe); bare Process launch does not.
+        // LaunchServices discards CLI arguments when it reuses a Chromium instance.
         configuration.createsNewApplicationInstance = createsNewApplicationInstance
-        NSWorkspace.shared.openApplication(at: applicationURL, configuration: configuration) { @Sendable application, error in
-            Task { @MainActor in completion(error == nil, application) }
-        }
+        NSWorkspace.shared.openApplication(at: applicationURL, configuration: configuration,
+                                           completionHandler: Self.workspaceReply(completion))
     }
 }
 
 @MainActor
 final class ProcessExecutor: ProcessExecuting {
     private final class PendingProcess {
-        let process: Process
-        let completion: @MainActor (Bool) -> Void
-        var timeoutWorkItem: DispatchWorkItem?
+        let completion: @MainActor (ProcessExecutionResult) -> Void
+        var cancelTimer: (() -> Void)?
 
-        init(process: Process, completion: @escaping @MainActor (Bool) -> Void) {
-            self.process = process
+        init(completion: @escaping @MainActor (ProcessExecutionResult) -> Void) {
             self.completion = completion
         }
     }
@@ -97,230 +90,213 @@ final class ProcessExecutor: ProcessExecuting {
     private var pendingProcesses: [UUID: PendingProcess] = [:]
 
     func run(
-        executableURL: URL,
-        arguments: [String],
-        waitForTermination: Bool,
-        terminationTimeout: TimeInterval?,
-        shouldTerminateOnTimeout: @escaping @MainActor (_ processIdentifier: pid_t) -> Bool,
-        completion: @escaping @MainActor (Bool) -> Void
+        executableURL: URL, arguments: [String], waitForTermination: Bool, terminationTimeout: TimeInterval?,
+        shouldTerminateOnTimeout: @escaping @MainActor (pid_t) -> Bool,
+        completion: @escaping @MainActor (ProcessExecutionResult) -> Void
     ) {
         let process = Process()
         process.executableURL = executableURL
         process.arguments = arguments
-
-        let processID = UUID()
-        if waitForTermination {
-            let pendingProcess = PendingProcess(process: process, completion: completion)
-            pendingProcesses[processID] = pendingProcess
-            process.terminationHandler = { [weak self] terminatedProcess in
-                let wasSuccessful = terminatedProcess.terminationReason == .exit && terminatedProcess.terminationStatus == 0
-                Task { @MainActor in
-                    self?.completePendingProcess(id: processID, result: wasSuccessful, terminate: false)
-                }
-            }
-            if let terminationTimeout {
-                let timeoutWorkItem = DispatchWorkItem { [weak self] in
-                    Task { @MainActor in
-                        self?.completePendingProcess(
-                            id: processID,
-                            result: false,
-                            terminate: shouldTerminateOnTimeout(process.processIdentifier)
-                        )
-                    }
-                }
-                pendingProcess.timeoutWorkItem = timeoutWorkItem
-                DispatchQueue.main.asyncAfter(deadline: .now() + terminationTimeout, execute: timeoutWorkItem)
+        let id = UUID()
+        let observation = waitForTermination ? nil : ColdLaunchProcessObservation()
+        // Install both forms of exit observation before spawn, including for a short-lived cold child.
+        process.terminationHandler = { [weak self] child in
+            let record = ProcessTerminationRecord(reason: child.terminationReason, status: child.terminationStatus)
+            Task { @MainActor in
+                if let observation { observation.record(record) }
+                else { self?.completePendingProcess(id: id, result: .terminated(record)) }
             }
         }
-
-        do {
-            try process.run()
-            if !waitForTermination {
-                completion(true)
+        // Process.run() can block while spawning. Keep the main actor available for
+        // routing deadlines and only inspect the child after run() has returned.
+        let spawn = Task.detached(priority: .userInitiated) { try process.run() }
+        if waitForTermination {
+            let pending = PendingProcess(completion: completion)
+            pendingProcesses[id] = pending
+            if let terminationTimeout {
+                pending.cancelTimer = scheduleRoutingDeadline(after: terminationTimeout) { [weak self] in
+                    guard self?.completePendingProcess(id: id, result: .timedOut) == true else { return }
+                    Task {
+                        try await spawn.value
+                        if process.isRunning, shouldTerminateOnTimeout(process.processIdentifier) {
+                            process.terminate()
+                        }
+                    }
+                }
             }
-        } catch {
-            pendingProcesses.removeValue(forKey: processID)?.timeoutWorkItem?.cancel()
-            AppLog.routing.error("Gecko private launch process could not start: \(error.localizedDescription, privacy: .public)")
-            completion(false)
+        }
+        Task {
+            do {
+                try await spawn.value
+                if let observation { completion(.started(pid: process.processIdentifier, observation: observation)) }
+            } catch {
+                let result = ProcessExecutionResult.spawnFailed(errorCode: (error as NSError).code)
+                if waitForTermination { completePendingProcess(id: id, result: result) }
+                else { completion(result) }
+            }
         }
     }
 
-    private func completePendingProcess(id: UUID, result: Bool, terminate: Bool) {
-        guard let pendingProcess = pendingProcesses.removeValue(forKey: id) else { return }
-        pendingProcess.timeoutWorkItem?.cancel()
-        if terminate, pendingProcess.process.isRunning {
-            pendingProcess.process.terminate()
-        }
-        pendingProcess.completion(result)
+    @discardableResult
+    private func completePendingProcess(id: UUID, result: ProcessExecutionResult) -> Bool {
+        guard let pending = pendingProcesses.removeValue(forKey: id) else { return false }
+        pending.cancelTimer?()
+        pending.completion(result)
+        return true
     }
 }
 
-/// Starts a Gecko-based browser through its own executable so that its Private
-/// argument reaches an already-running profile. LaunchServices drops
-/// command-line arguments when it reuses an existing app instance.
 @MainActor
 final class GeckoPrivateProcessLauncher: GeckoPrivateLaunching {
-    private static let runningGeckoForwarderTimeout: TimeInterval = 10
     private let processExecutor: ProcessExecuting
-    private let runningApplicationProcessIdentifiers: @MainActor (String) -> Set<pid_t>
+    private let runningApplications: (String) -> [NSRunningApplication]
     private let executableResolver: (URL) -> URL?
 
-    init(
-        processExecutor: ProcessExecuting = ProcessExecutor(),
-        runningApplicationProcessIdentifiers: @escaping @MainActor (String) -> Set<pid_t> = { bundleIdentifier in
-            Set(
-                NSRunningApplication.runningApplications(withBundleIdentifier: bundleIdentifier)
-                    .map(\.processIdentifier)
-            )
-        },
-        executableResolver: @escaping (URL) -> URL? = { applicationURL in
-            Bundle(url: applicationURL)?.executableURL
-        }
-    ) {
+    init(processExecutor: ProcessExecuting = ProcessExecutor(),
+         runningApplications: @escaping (String) -> [NSRunningApplication] = NSRunningApplication.runningApplications(withBundleIdentifier:),
+         executableResolver: @escaping (URL) -> URL? = { Bundle(url: $0)?.executableURL }) {
         self.processExecutor = processExecutor
-        self.runningApplicationProcessIdentifiers = runningApplicationProcessIdentifiers
+        self.runningApplications = runningApplications
         self.executableResolver = executableResolver
     }
 
-    func openPrivateWindow(
-        at applicationURL: URL,
-        bundleIdentifier: String,
-        arguments: [String],
-        completion: @escaping @MainActor (Bool) -> Void
-    ) {
+    func openPrivateWindow(at applicationURL: URL, bundleIdentifier: String, arguments: [String],
+                           timeout: TimeInterval, completion: @escaping @MainActor (LaunchOutcome) -> Void) {
         guard let executableURL = executableResolver(applicationURL) else {
-            AppLog.routing.error("Gecko private launch executable could not be resolved")
-            completion(false)
+            completion(.failedBeforeDelivery(.preDeliveryCheckFailed(detail: "Browser executable could not be resolved.")))
             return
         }
-        let originalProcessIdentifiers = runningApplicationProcessIdentifiers(bundleIdentifier)
-        let isRunning = !originalProcessIdentifiers.isEmpty
+        let running = runningApplications(bundleIdentifier).filter { !$0.isTerminated }
+        let recipient = running.first(where: \.isActive) ?? running.first
+        let originalPIDs = Set(running.map(\.processIdentifier))
         processExecutor.run(
-            executableURL: executableURL,
-            arguments: arguments,
-            waitForTermination: isRunning,
-            terminationTimeout: isRunning ? Self.runningGeckoForwarderTimeout : nil,
-            shouldTerminateOnTimeout: { [runningApplicationProcessIdentifiers] launchedProcessIdentifier in
-                // Timeout cleanup kills only a stray forwarder: never a process still
-                // registered under the browser's bundle identifier (it may have become
-                // a genuine browser instance), and only while an originally running
-                // instance survives, so the user's own browser is never the casualty.
-                let currentProcessIdentifiers = runningApplicationProcessIdentifiers(bundleIdentifier)
-                guard !currentProcessIdentifiers.contains(launchedProcessIdentifier) else {
-                    return false
-                }
-                return !originalProcessIdentifiers.isDisjoint(with: currentProcessIdentifiers)
-            },
-            completion: completion
-        )
+            executableURL: executableURL, arguments: arguments, waitForTermination: recipient != nil,
+            terminationTimeout: recipient == nil ? nil : timeout,
+            shouldTerminateOnTimeout: { [runningApplications] pid in
+                // Only terminate a stray forwarder while an original browser still exists.
+                let current = Set(runningApplications(bundleIdentifier).filter { !$0.isTerminated }.map(\.processIdentifier))
+                return !current.contains(pid) && !originalPIDs.isDisjoint(with: current)
+            }
+        ) { result in
+            switch result {
+            case let .started(pid, observation):
+                completion(.accepted(LaunchTargetInfo(pid: pid, bundleIdentifier: bundleIdentifier,
+                                                      isColdLaunch: true, coldLaunchObservation: observation)))
+            case let .terminated(record) where record.reason == .uncaughtSignal:
+                completion(.deliveryUnknown(.processTerminatedBySignal(signal: record.status)))
+            case let .terminated(record) where record.status != 0:
+                completion(.deliveryUnknown(.processExitedUnconfirmed(exitCode: record.status)))
+            case .terminated:
+                completion(.accepted(LaunchTargetInfo(application: recipient, bundleIdentifier: bundleIdentifier, isColdLaunch: false)))
+            case let .spawnFailed(code): completion(.failedBeforeDelivery(.processSpawnFailed(errorCode: code)))
+            case .timedOut: completion(.deliveryUnknown(.forwardProcessTimedOut))
+            }
+        }
     }
 }
 
 @MainActor
-final class BrowserLauncher {
+final class BrowserLauncher: DestinationLaunching {
     private let workspace: WorkspaceOpening
     private let geckoPrivateLauncher: GeckoPrivateLaunching
-    private let applicationActivator: ApplicationActivating
-    private var pendingLaunches: [UUID: PendingLaunch] = [:]
-
-    private final class PendingLaunch {
-        var deliveryHandled = false
-        var activation: ActivationCancellation?
-        let completion: @MainActor @Sendable (Bool) -> Void
-        init(completion: @escaping @MainActor @Sendable (Bool) -> Void) { self.completion = completion }
+    private let launchTimeout: TimeInterval
+    private let schedule: RoutingSchedule
+    private let runningApplications: (Browser) -> [NSRunningApplication]
+    private struct PendingLaunch {
+        let cancelTimer: () -> Void
+        let completion: @MainActor (LaunchOutcome) -> Void
     }
+    private var pendingLaunches: [LaunchToken: PendingLaunch] = [:]
 
-    init(
-        workspace: WorkspaceOpening = NSWorkspaceOpener(),
-        geckoPrivateLauncher: GeckoPrivateLaunching = GeckoPrivateProcessLauncher(),
-        applicationActivator: ApplicationActivating = NSRunningApplicationActivator()
-    ) {
+    init(workspace: WorkspaceOpening = NSWorkspaceOpener(),
+         geckoPrivateLauncher: GeckoPrivateLaunching = GeckoPrivateProcessLauncher(),
+         launchTimeout: TimeInterval = 4,
+         schedule: @escaping RoutingSchedule = scheduleRoutingDeadline,
+         runningApplications: @escaping (Browser) -> [NSRunningApplication] = { browser in
+             let url = browser.appURL.resolvingSymlinksInPath()
+             return NSRunningApplication.runningApplications(withBundleIdentifier: browser.bundleIdentifier)
+                 .filter { $0.bundleURL?.resolvingSymlinksInPath() == url }
+         }) {
         self.workspace = workspace
         self.geckoPrivateLauncher = geckoPrivateLauncher
-        self.applicationActivator = applicationActivator
+        self.launchTimeout = launchTimeout
+        self.schedule = schedule
+        self.runningApplications = runningApplications
     }
 
-    func open(_ url: URL, in destination: OpenDestination, completion: @escaping @MainActor @Sendable (Bool) -> Void) {
+    func open(_ url: URL, in destination: OpenDestination, token: LaunchToken = LaunchToken(),
+              completion: @escaping @MainActor @Sendable (LaunchOutcome) -> Void) {
         let browser = destination.browser
-        let id = UUID()
-        let request = PendingLaunch(completion: completion)
-        pendingLaunches[id] = request
-        switch destination.mode {
-        case .normal:
-            let launchCompletion = completionAfterActivation(id: id, for: browser, mayActivateOnLaunch: true)
-            workspace.openURLs([url], withApplicationAt: browser.appURL, completion: launchCompletion)
-        case .privateBrowsing:
-            guard let adapter = BrowserDefinition.definition(for: browser.bundleIdentifier)?.privateLaunchAdapter else {
-                AppLog.routing.error("Private launch is unavailable for \(browser.name, privacy: .public)")
-                finish(id: id, delivered: false)
+        let adapter = BrowserDefinition.definition(for: browser.bundleIdentifier)?.privateLaunchAdapter
+        if destination.mode == .privateBrowsing {
+            guard adapter != nil else { completion(.failedBeforeDelivery(.destinationUnavailable)); return }
+            guard destination.mode.supports(url) else { completion(.failedBeforeDelivery(.invalidURLFormat)); return }
+        }
+
+        let isGecko = destination.mode == .privateBrowsing && adapter?.family == .firefox
+        let timeout: UnknownDeliveryReason = isGecko ? .forwardProcessTimedOut : .workspaceCallbackTimedOut
+        let finish: @MainActor (LaunchOutcome) -> Void = { [self] outcome in
+            guard let pending = pendingLaunches.removeValue(forKey: token) else {
+                AppLog.routing.debug("Ignored late browser launch callback for \(token.value, privacy: .public)")
                 return
             }
-            let launchCompletion = completionAfterActivation(
-                id: id, for: browser, mayActivateOnLaunch: adapter.family == .firefox
-            )
-            switch adapter.family {
-            case .chromium:
-                workspace.openApplication(
-                    at: browser.appURL,
-                    arguments: privateArguments(for: adapter, url: url),
-                    createsNewApplicationInstance: true,
-                    completion: launchCompletion
-                )
-            case .firefox:
-                geckoPrivateLauncher.openPrivateWindow(
-                    at: browser.appURL,
-                    bundleIdentifier: browser.bundleIdentifier,
-                    arguments: privateArguments(for: adapter, url: url),
-                    completion: { success in
-                        launchCompletion(success, nil)
-                    }
-                )
+            pending.cancelTimer()
+            pending.completion(outcome)
+        }
+        let cancel = schedule(launchTimeout) { finish(.deliveryUnknown(timeout)) }
+        pendingLaunches[token] = PendingLaunch(cancelTimer: cancel, completion: completion)
+
+        if destination.mode == .privateBrowsing, let adapter, isGecko {
+            geckoPrivateLauncher.openPrivateWindow(at: browser.appURL, bundleIdentifier: browser.bundleIdentifier,
+                arguments: [adapter.privateWindowArgument, url.absoluteString], timeout: launchTimeout, completion: finish)
+            return
+        }
+        let running = runningApplications(browser).filter { !$0.isTerminated }
+        let reply: WorkspaceCompletion = { result in
+            switch result {
+            case let .success(application):
+                // A nil forced-instance reply cannot identify a pre-launch process
+                // as the recipient while the new instance is still registering.
+                let recipient = application
+                // A forced Chromium instance may host the new window itself or
+                // forward the arguments and exit. Only pre-launch instances can take over.
+                let canForward = destination.mode == .privateBrowsing && !running.contains {
+                    $0.processIdentifier == application?.processIdentifier
+                }
+                let excludedPIDs = destination.mode == .privateBrowsing && application == nil
+                    ? Set(running.map(\.processIdentifier)) : []
+                finish(.accepted(LaunchTargetInfo(application: recipient, bundleIdentifier: browser.bundleIdentifier,
+                                                  isColdLaunch: running.isEmpty, forwardingRecipients: canForward ? running : [],
+                                                  discoveryURL: recipient == nil ? browser.appURL : nil,
+                                                  excludedDiscoveryPIDs: excludedPIDs)))
+            case let .failure(error):
+                finish(Self.workspaceFailure(error))
             }
+        }
+        if destination.mode == .privateBrowsing, let adapter {
+            workspace.openApplication(at: browser.appURL, arguments: [adapter.privateWindowArgument, "--", url.absoluteString],
+                                      createsNewApplicationInstance: true, completion: reply)
+        } else {
+            workspace.openURLs([url], withApplicationAt: browser.appURL, completion: reply)
         }
     }
 
-    /// Cancels only Eligo's activation work, never the browser or URL delivery.
-    /// Any already-issued system request retains its presentation barrier.
-    func cancelPendingActivations() {
-        let activations = pendingLaunches.values.compactMap(\.activation)
-        activations.forEach { $0.cancel() }
-    }
-
-    func whenActivationSettles(_ completion: @escaping @MainActor @Sendable () -> Void) {
-        applicationActivator.whenActivationSettles(completion)
-    }
-
-    private func completionAfterActivation(
-        id: UUID,
-        for browser: Browser,
-        mayActivateOnLaunch: Bool
-    ) -> @MainActor @Sendable (Bool, NSRunningApplication?) -> Void {
-        let bundleIdentifier = browser.bundleIdentifier
-        return { [self] success, preferredApplication in
-            guard let request = pendingLaunches[id], !request.deliveryHandled else { return }
-            request.deliveryHandled = true
-            guard success else {
-                finish(id: id, delivered: false)
-                return
-            }
-            let activation = applicationActivator.activate(
-                bundleIdentifier: bundleIdentifier,
-                preferredApplication: preferredApplication,
-                mayActivateOnLaunch: mayActivateOnLaunch
-            ) { [self] _ in
-                // Focus failure never changes successful delivery into a retry.
-                finish(id: id, delivered: true)
-            }
-            pendingLaunches[id]?.activation = activation
+    private static func workspaceFailure(_ error: NSError) -> LaunchOutcome {
+        // Lookup, executable and permission rejections precede delivery. An Apple event
+        // timeout or an unfamiliar system error may arrive after the URL was consumed.
+        let rejected: Bool
+        switch error.domain {
+        case NSOSStatusErrorDomain:
+            rejected = [Int(kLSApplicationNotFoundErr), Int(kLSNoExecutableErr), Int(kLSNotAnApplicationErr),
+                        Int(kLSIncompatibleApplicationVersionErr), fnfErr, permErr].contains(error.code)
+        case NSCocoaErrorDomain:
+            rejected = [NSFileNoSuchFileError, NSFileReadNoSuchFileError, NSFileReadNoPermissionError,
+                        NSExecutableNotLoadableError, NSExecutableArchitectureMismatchError].contains(error.code)
+        case NSPOSIXErrorDomain:
+            rejected = [Int(ENOENT), Int(ENOEXEC), Int(EACCES)].contains(error.code)
+        default: rejected = false
         }
-    }
-
-    private func finish(id: UUID, delivered: Bool) {
-        guard let request = pendingLaunches.removeValue(forKey: id) else { return }
-        request.completion(delivered)
-    }
-
-    private func privateArguments(for adapter: PrivateLaunchAdapter, url: URL) -> [String] {
-        [adapter.privateWindowArgument, url.absoluteString]
+        return rejected ? .failedBeforeDelivery(.launchServicesRejected(domain: error.domain, code: error.code))
+                        : .deliveryUnknown(.workspaceError(domain: error.domain, code: error.code))
     }
 }

@@ -23,30 +23,24 @@ final class ChooserClickMonitor {
         panel: NSPanel,
         events: ChooserMouseEvents,
         startedAt: TimeInterval,
+        isStatusItemClick: @escaping @MainActor (NSEvent) -> Bool = { _ in false },
         onOutsideClick: @escaping @MainActor () -> Void
     ) {
         let mask: NSEvent.EventTypeMask = [.leftMouseDown, .rightMouseDown, .otherMouseDown]
-        let local = events.addLocal(mask) { [weak panel] event in
-            // NSEvent calls both monitor handlers on the main thread. Menu/control
-            // tracking events bypass sendEvent and do not pass through this monitor.
+        // AppKit calls both monitors on the main thread. Either may see a click
+        // inside the chooser before a Private button sends its action.
+        let handleClick: (NSEvent) -> Void = { [weak panel] event in
             MainActor.assumeIsolated {
-                if let panel, event.timestamp > startedAt, !Self.belongsToChooser(event.window, panel: panel) {
-                    onOutsideClick()
-                }
+                guard let panel, event.timestamp > startedAt, !isStatusItemClick(event),
+                      !Self.belongsToChooser(event.window, panel: panel) else { return }
+                onOutsideClick()
             }
+        }
+        let local = events.addLocal(mask) { event in
+            handleClick(event)
             return event // Never swallow the user's click in another Eligo window.
         }
-        let global = events.addGlobal(mask) { [weak panel] event in
-            MainActor.assumeIsolated {
-                // Real event streams can report the chooser's own click through
-                // both monitors before a Private button sends its action. Check
-                // the target window here too; the monitor source is not enough.
-                // Older clicks still cannot dismiss a later presentation.
-                if let panel, event.timestamp > startedAt, !Self.belongsToChooser(event.window, panel: panel) {
-                    onOutsideClick()
-                }
-            }
-        }
+        let global = events.addGlobal(mask, handleClick)
         tokens = [local, global].compactMap { $0 }
         remove = events.remove
         if local == nil || global == nil {

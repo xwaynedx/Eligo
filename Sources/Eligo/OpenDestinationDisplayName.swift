@@ -1,7 +1,7 @@
 import SwiftUI
 
 extension OpenDestination {
-    /// 提供文本描述，供搜索、辅助功能及不展示图标的位置使用。
+    /// Returns a text label for search, accessibility, and views without icons.
     @MainActor
     func displayName(using appLanguageStore: AppLanguageStore) -> String {
         id.displayName(browserName: browser.name, using: appLanguageStore)

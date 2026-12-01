@@ -2,7 +2,11 @@ import AppKit
 import Combine
 
 @MainActor
-final class MenuBarController {
+final class MenuBarController: NSObject, NSMenuDelegate {
+    private let router: URLRouter
+    private let activator: any ApplicationActivating
+    private var pendingItems: [NSMenuItem] = []
+    let menu = NSMenu()
     private let statusItem: NSStatusItem
     private let routingPreferencesStore: RoutingPreferencesStore
     private let appLanguageStore: AppLanguageStore
@@ -25,8 +29,11 @@ final class MenuBarController {
         onShowWelcomeGuide: @escaping () -> Void,
         routingPreferencesStore: RoutingPreferencesStore,
         appLanguageStore: AppLanguageStore,
+        router: URLRouter, activator: any ApplicationActivating,
         onQuit: @escaping () -> Void
     ) {
+        self.router = router
+        self.activator = activator
         self.routingPreferencesStore = routingPreferencesStore
         self.appLanguageStore = appLanguageStore
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
@@ -38,7 +45,8 @@ final class MenuBarController {
         showWelcomeGuideItem = MenuActionItem(title: appLanguageStore.text("Show Welcome Guide"), actionHandler: onShowWelcomeGuide)
         quitItem = MenuActionItem(title: appLanguageStore.text("Quit"), actionHandler: onQuit)
 
-        let menu = NSMenu()
+        super.init()
+        menu.delegate = self
         menu.addItem(settingsItem)
         alwaysShowChooserItem.target = self
         alwaysShowChooserItem.action = #selector(toggleAlwaysShowChooser)
@@ -50,6 +58,9 @@ final class MenuBarController {
         menu.addItem(.separator())
         menu.addItem(quitItem)
         statusItem.menu = menu
+        router.stateChanged = { [weak self, weak menu] in
+            if let menu { self?.updatePendingItems(in: menu) }
+        }
 
         settingsCancellable = routingPreferencesStore.$settings.sink { [weak self] settings in
             self?.updateAlwaysShowChooserState(isEnabled: settings.alwaysShowChooser)
@@ -60,6 +71,45 @@ final class MenuBarController {
             // again, otherwise the menu can remain in the previous language.
             self?.updateLocalizedMenuTitles(for: language)
         }
+    }
+
+    func menuNeedsUpdate(_ menu: NSMenu) { updatePendingItems(in: menu) }
+
+    func isStatusItemClick(_ event: NSEvent) -> Bool {
+        guard let button = statusItem.button, let window = button.window else { return false }
+        if event.window === window { return true }
+        let rect = window.convertToScreen(button.convert(button.bounds, to: nil))
+        return event.window == nil && rect.contains(event.locationInWindow)
+    }
+
+    private func updatePendingItems(in menu: NSMenu) {
+        pendingItems.forEach { menu.removeItem($0) }
+        pendingItems.removeAll()
+        if router.pendingCount > 0 {
+            let title = router.pendingCount == 1 ? appLanguageStore.text("1 link waiting")
+                : appLanguageStore.format("%ld links waiting", router.pendingCount)
+            let count = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            count.isEnabled = false
+            pendingItems.append(count)
+        }
+        if let id = router.activeRequestID {
+            switch router.phase {
+            case let .awaitingUser(context) where !context.isInFront():
+                pendingItems.append(MenuActionItem(title: appLanguageStore.text("Return to Pending Link")) { [weak router] in
+                    guard router?.activeRequestID == id, case let .awaitingUser(current) = router?.phase,
+                          current === context, !context.isInFront() else { return }
+                    context.bringToFront()
+                })
+            case let .settlingActivation(token):
+                pendingItems.append(MenuActionItem(title: appLanguageStore.text("Stop Waiting for Browser Activation and Continue")) { [weak self] in
+                    guard let self, router.activeRequestID == id, case .settlingActivation(token) = router.phase else { return }
+                    activator.releaseManually(token: token)
+                })
+            default: break
+            }
+        }
+        if !pendingItems.isEmpty { pendingItems.append(.separator()) }
+        for (index, item) in pendingItems.enumerated() { menu.insertItem(item, at: index) }
     }
 
     @objc private func toggleAlwaysShowChooser() {

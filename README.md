@@ -21,7 +21,7 @@ Eligo is a native macOS menu bar app that lets you choose which browser opens a 
 - English and Simplified Chinese UI.
 - Routing settings, language, and optional Launch at Login in General, with setup status and configuration recovery actions.
 
-Private mode is verified on real hardware for Google Chrome, Zen Browser, Helium, and stable Firefox. Brave and Microsoft Edge have declared Private support that is still awaiting real-device verification.
+Private mode is verified on real hardware for Google Chrome, Brave Browser, Zen Browser, Helium, and stable Firefox. Chrome, Brave, and Helium have also passed cold/warm launches through the current Eligo app and Cookie-isolation checks. Microsoft Edge declares Private support; its real-device verification is deferred.
 
 Firefox Nightly retains Normal and Private opening, but is excluded from formal real-device acceptance testing and carries no stability commitment. Other browsers retain Normal opening until a browser-specific Private path is verified.
 
@@ -43,6 +43,8 @@ Hover over the link or hold Option to preview the full URL in a separate popover
 | Shift + 1–9, Shift + 0 | Open the corresponding browser's Private destination |
 | Shift + Return | Open the selected browser's Private destination |
 | ⌘Return | Prefill a rule for this site using the currently highlighted destination |
+
+Private actions and shortcuts are available for HTTP and HTTPS links. Local HTML files (`.html`, `.htm`, and `.xhtml`) open in Normal mode.
 
 On layouts such as French AZERTY, typing a top-row digit requires Shift, so that key combination requests Private mode. For Normal mode, use the numeric keypad or select the browser with ↑ / ↓ and press Return.
 

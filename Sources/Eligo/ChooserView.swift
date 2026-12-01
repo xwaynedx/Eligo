@@ -19,6 +19,7 @@ final class ChooserView: NSVisualEffectView {
         didSet { updateRowAvailability() }
     }
     var onCancel: (() -> Void)?
+    var onRescan: (() -> Void)?
     var onCreateRule: ((String, OpenDestination) -> Void)? {
         didSet { updateRuleActions() }
     }
@@ -31,6 +32,7 @@ final class ChooserView: NSVisualEffectView {
     private let linkSource: LinkSource?
     private var selection: ChooserSelection
     private var titleView: URLTitleView?
+    private var rescanButton: ChooserActionButton?
     private let ruleButton = ChooserActionButton()
     private let rowsScrollView = NSScrollView()
     private let rowsDocumentView = ChooserRowsView()
@@ -199,6 +201,8 @@ final class ChooserView: NSVisualEffectView {
         return true
     }
 
+    @objc private func rescan() { onRescan?() }
+
     @objc private func createRule() { createRuleForSelection() }
 
     private func setupView(rowHeight: CGFloat, pasteboard: any LinkCopyPasteboard) {
@@ -263,7 +267,26 @@ final class ChooserView: NSVisualEffectView {
             rowsScrollView.bottomAnchor.constraint(equalTo: bottomAnchor, constant: ruleHost == nil ? -10 : -44)
         ])
 
-        if ruleHost != nil {
+        if selection.rows.isEmpty {
+            let label = NSTextField(wrappingLabelWithString: AppLanguageStore.localizedText("Browser discovery timed out.", for: language))
+            label.alignment = .center
+            let retry = ChooserActionButton()
+            retry.title = AppLanguageStore.localizedText("Rescan", for: language)
+            retry.bezelStyle = .rounded
+            retry.target = self
+            retry.action = #selector(rescan)
+            retry.setAccessibilityIdentifier("chooser.rescan")
+            retry.onKeyDown = { [weak self] event in self?.handleKeyDown(event) ?? false }
+            rescanButton = retry
+            let empty = NSStackView(views: [label, retry])
+            empty.orientation = .vertical
+            empty.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(empty)
+            NSLayoutConstraint.activate([
+                empty.centerXAnchor.constraint(equalTo: centerXAnchor),
+                empty.topAnchor.constraint(equalTo: previousBottom, constant: 10)
+            ])
+        } else if ruleHost != nil {
             ruleButton.title = AppLanguageStore.localizedText("Create rule for this site…", for: language)
             ruleButton.font = .systemFont(ofSize: 11)
             ruleButton.isBordered = false
@@ -375,7 +398,7 @@ final class ChooserView: NSVisualEffectView {
         }
         let focusableViews: [NSView] = [self]
             + [titleView?.copyButton, titleView?.expandButton].compactMap { $0 }
-            + rowActions + (ruleHost == nil ? [] : [ruleButton])
+            + rowActions + [rescanButton, ruleButton.superview == nil ? nil : ruleButton].compactMap { $0 }
         guard focusableViews.count > 1 else { return }
         for (index, view) in focusableViews.enumerated() {
             view.nextKeyView = focusableViews[(index + 1) % focusableViews.count]
@@ -918,7 +941,7 @@ private extension ChooserView {
     static let titleToSourceSpacing: CGFloat = 2
     static let sourceAreaHeight: CGFloat = titleToSourceSpacing + LinkSourceView.lineHeight
 
-    /// 浏览器列表决定固定宽度，完整链接在独立浮层中换行。
+    /// The browser list sets the chooser's fixed width. The full URL wraps in a separate preview panel.
     static func preferredWidth(browsers: [Browser]) -> CGFloat {
         let widestBrowserName = browsers
             .map { textWidth($0.name, font: .systemFont(ofSize: 13, weight: .regular)) }

@@ -137,7 +137,7 @@ final class ChooserSelectionModelTests: XCTestCase {
         XCTAssertTrue(selection.selectPrivate(at: 0))
         XCTAssertEqual(selection.selectedMode, .privateBrowsing)
 
-        // 普通数字键独立于当前模式，始终打开普通模式。
+        // An unmodified number key opens the browser in normal mode regardless of the selected mode.
         let transition = selection.reduce(.selectByNumber(index: 0))
 
         XCTAssertEqual(

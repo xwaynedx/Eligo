@@ -8,9 +8,9 @@ final class URLRouterTests: XCTestCase {
         let router = URLRouter()
         var received: [URL] = []
         var completions: [@MainActor @Sendable () -> Void] = []
-        router.setHandler { link, completion in
-            received.append(link.url)
-            completions.append(completion)
+        router.setHandler { request in
+            received.append(request.link.url)
+            completions.append(request.finish)
         }
         let urls = (1...3).map { URL(string: "https://example.com/\($0)")! }
         urls.forEach { router.route(IncomingLink(url: $0)) }
@@ -29,9 +29,9 @@ final class URLRouterTests: XCTestCase {
         var handledURLs: [URL] = []
         var completions: [@MainActor @Sendable () -> Void] = []
 
-        router.setHandler { link, completion in
-            handledURLs.append(link.url)
-            completions.append(completion)
+        router.setHandler { request in
+            handledURLs.append(request.link.url)
+            completions.append(request.finish)
         }
 
         router.route(IncomingLink(url: firstURL))
@@ -58,9 +58,9 @@ final class URLRouterTests: XCTestCase {
         var received: [IncomingLink] = []
         var completions: [@MainActor @Sendable () -> Void] = []
 
-        router.setHandler { link, completion in
-            received.append(link)
-            completions.append(completion)
+        router.setHandler { request in
+            received.append(request.link)
+            completions.append(request.finish)
         }
 
         router.route(IncomingLink(url: firstURL, source: source))
@@ -96,9 +96,9 @@ final class URLRouterTests: XCTestCase {
         links.forEach { router.route($0) }
         XCTAssertTrue(received.isEmpty)
         XCTAssertTrue(completions.isEmpty)
-        router.setHandler { link, completion in
-            received.append(link)
-            completions.append(completion)
+        router.setHandler { request in
+            received.append(request.link)
+            completions.append(request.finish)
         }
 
         XCTAssertEqual(received, [links[0]])
@@ -114,9 +114,9 @@ final class URLRouterTests: XCTestCase {
         let urls = (1...4).map { URL(string: "https://example.com/\($0)")! }
         var received: [URL] = []
         var completions: [@MainActor @Sendable () -> Void] = []
-        let handler: URLRouter.URLHandler = { link, completion in
-            received.append(link.url)
-            completions.append(completion)
+        let handler: URLRouter.URLHandler = { request in
+            received.append(request.link.url)
+            completions.append(request.finish)
         }
         router.route(IncomingLink(url: urls[0]))
         router.route(IncomingLink(url: urls[1]))
@@ -130,9 +130,9 @@ final class URLRouterTests: XCTestCase {
         router.route(IncomingLink(url: urls[3]))
         XCTAssertEqual(received, [urls[0]])
         var replacementReceived: [URL] = []
-        router.setHandler { link, completion in
-            replacementReceived.append(link.url)
-            handler(link, completion)
+        router.setHandler { request in
+            replacementReceived.append(request.link.url)
+            handler(request)
         }
         XCTAssertEqual(received, Array(urls.prefix(2)))
         completions[0]() // The old handler cannot finish the replacement's request.
@@ -151,13 +151,13 @@ final class URLRouterTests: XCTestCase {
         router.route(IncomingLink(url: urls[0]))
         router.route(IncomingLink(url: urls[1]))
         var received: [URL] = []
-        router.setHandler { link, completion in
-            received.append(link.url)
-            if link.url == urls[0] {
+        router.setHandler { request in
+            received.append(request.link.url)
+            if request.link.url == urls[0] {
                 router.route(IncomingLink(url: urls[2]))
             }
-            completion()
-            completion()
+            request.finish()
+            request.finish()
         }
         XCTAssertEqual(received, urls)
     }
@@ -173,9 +173,9 @@ final class URLRouterTests: XCTestCase {
         router.route(IncomingLink(url: URL(fileURLWithPath: "/tmp/notes.txt")))
         router.route(IncomingLink(url: URL(string: "mailto:test@example.com")!))
         var received: [IncomingLink] = []
-        router.setHandler { link, completion in
-            received.append(link)
-            completion()
+        router.setHandler { request in
+            received.append(request.link)
+            request.finish()
         }
         XCTAssertEqual(received, links)
     }
@@ -186,9 +186,9 @@ final class URLRouterTests: XCTestCase {
         urls.forEach { router.route(IncomingLink(url: $0)) }
         var received: [URL] = []
         var completions: [@MainActor @Sendable () -> Void] = []
-        router.setHandler { link, completion in
-            received.append(link.url)
-            completions.append(completion)
+        router.setHandler { request in
+            received.append(request.link.url)
+            completions.append(request.finish)
         }
         let first = try XCTUnwrap(completions.first)
         await Task { @MainActor in
@@ -207,15 +207,15 @@ final class URLRouterTests: XCTestCase {
         let urls = (1...2).map { URL(string: "https://example.com/\($0)")! }
         urls.forEach { router.route(IncomingLink(url: $0)) }
         var received: [URL] = []
-        router.setHandler { link, completion in
-            received.append(link.url)
+        router.setHandler { request in
+            received.append(request.link.url)
             router.setHandler(nil)
-            completion()
+            request.finish()
         }
         XCTAssertEqual(received, [urls[0]])
-        router.setHandler { link, completion in
-            received.append(link.url)
-            completion()
+        router.setHandler { request in
+            received.append(request.link.url)
+            request.finish()
         }
         XCTAssertEqual(received, urls)
     }

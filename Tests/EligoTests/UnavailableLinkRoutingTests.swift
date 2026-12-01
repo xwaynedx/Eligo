@@ -69,6 +69,7 @@ final class UnavailableLinkRoutingTests: XCTestCase {
         let clock = ActivationTestClock()
         let coordinator = LinkRoutingCoordinator(
             browserRepository: repository, destinationLauncher: launcher, chooser: chooser,
+            activator: ImmediateTestActivator(),
             routingPreferencesStore: store, appLanguageStore: makeEnglishAppLanguageStore(),
             now: { clock.now }, schedule: clock.schedule, onOpenSettings: {}
         )
@@ -102,16 +103,19 @@ final class UnavailableLinkRoutingTests: XCTestCase {
         launcher.results = [false]
         var coordinator: LinkRoutingCoordinator? = LinkRoutingCoordinator(
             browserRepository: repository, destinationLauncher: launcher, chooser: chooser,
+            activator: ImmediateTestActivator(),
             routingPreferencesStore: makeIsolatedRoutingPreferencesStore(), appLanguageStore: makeEnglishAppLanguageStore(),
             onOpenSettings: {}
         )
         weak var owner = coordinator
         let router = URLRouter()
-        var completed = 0
+        var firstRequest: RoutingRequest?
+        var completed: Int { firstRequest?.finished == true ? 1 : 0 }
         var nextLinks = 0
-        router.setHandler { [weak coordinator] link, finish in
-            guard let coordinator else { nextLinks += 1; finish(); return }
-            coordinator.route(link) { completed += 1; finish() }
+        router.setHandler { [weak coordinator] request in
+            guard let coordinator else { nextLinks += 1; request.finish(); return }
+            firstRequest = request
+            coordinator.route(request)
         }
         router.route(IncomingLink(url: URL(string: "https://example.com/first")!))
         router.route(IncomingLink(url: URL(string: "https://example.com/second")!))
@@ -148,6 +152,7 @@ final class UnavailableLinkRoutingTests: XCTestCase {
             let clock = ActivationTestClock()
             let coordinator = LinkRoutingCoordinator(
                 browserRepository: repository, destinationLauncher: launcher, chooser: chooser,
+                activator: ImmediateTestActivator(),
                 routingPreferencesStore: makeIsolatedRoutingPreferencesStore(), appLanguageStore: makeEnglishAppLanguageStore(),
                 now: { clock.now }, schedule: clock.schedule, onOpenSettings: {}
             )
@@ -186,8 +191,10 @@ final class UnavailableLinkRoutingTests: XCTestCase {
             fixture.scanner.finish(0)
             await task.value
             XCTAssertTrue(fixture.launcher.opened.isEmpty)
-            XCTAssertEqual(fixture.chooser.primary?.title, "Choose Another Browser")
-            fixture.chooser.cancel?()
+            XCTAssertEqual(fixture.chooser.presentations, 1)
+            XCTAssertEqual(fixture.chooser.destinations.map(\.browser.appURL).first, fixture.replacement.appURL)
+            XCTAssertNil(fixture.chooser.rescan)
+            fixture.chooser.selection?(nil)
             fixture.clock.advance(to: 3)
             XCTAssertEqual(fixture.completed, 1)
             XCTAssertTrue(fixture.launcher.opened.isEmpty)
@@ -208,15 +215,15 @@ final class UnavailableLinkRoutingTests: XCTestCase {
         await waitForBrowserCondition { fixture.scanner.scanCount == 2 }
         await waitForBrowserCondition { fixture.clock.scheduled.contains { !fixture.clock.cancelled.contains($0.id) } }
         fixture.clock.advance(to: 2)
-        await waitForBrowserCondition { fixture.chooser.message?.contains("timed out") == true }
-        XCTAssertEqual(fixture.chooser.primary?.title, "Rescan")
-        fixture.chooser.primary?.perform()
+        await waitForBrowserCondition { fixture.chooser.rescan != nil }
+        XCTAssertNotNil(fixture.chooser.rescan)
+        fixture.chooser.rescan?()
         await waitForBrowserCondition { fixture.clock.scheduled.contains { !fixture.clock.cancelled.contains($0.id) } }
         fixture.scanner.finish(1)
-        await waitForBrowserCondition { !fixture.launcher.opened.isEmpty || fixture.chooser.presentations > 0 }
+        await waitForBrowserCondition { !fixture.launcher.opened.isEmpty }
         XCTAssertEqual(fixture.launcher.opened.map(\.id), [OpenDestinationID(browserID: fixture.old.id, mode: .privateBrowsing)])
         XCTAssertEqual(fixture.launcher.opened.first?.browser.appURL, fixture.replacement.appURL)
-        XCTAssertEqual(fixture.chooser.presentations, 0)
+        XCTAssertEqual(fixture.chooser.presentations, 1)
         XCTAssertEqual(fixture.completed, 1)
     }
 
@@ -334,9 +341,11 @@ final class UnavailableLinkRoutingTests: XCTestCase {
         XCTAssertNil(fixture.chooser.message)
         fixture.clock.advance(to: 2)
         await task.value
-        XCTAssertEqual(fixture.chooser.primary?.title, "Choose Another Browser")
+        XCTAssertEqual(fixture.chooser.presentations, 1)
+        XCTAssertNotNil(fixture.chooser.rescan)
         XCTAssertTrue(fixture.launcher.opened.isEmpty)
-        let cancel = try XCTUnwrap(fixture.chooser.cancel)
+        let selection = try XCTUnwrap(fixture.chooser.selection)
+        let cancel = { selection(nil) }
         cancel(); cancel()
         XCTAssertEqual(fixture.completed, 1)
         let scan = try XCTUnwrap(fixture.repository.discoveryTask)
@@ -385,7 +394,7 @@ final class UnavailableLinkRoutingTests: XCTestCase {
                 fixture.repository.refreshInstallations()
             }
             await task.value
-            XCTAssertEqual(fixture.chooser.primary?.title, "Open Settings")
+            XCTAssertEqual(fixture.chooser.primary?.title, "Copy Link and Open Settings")
             XCTAssertTrue(fixture.launcher.opened.isEmpty)
             if failure == 0 { XCTAssertEqual(fixture.defaults.data(forKey: BrowserPreferences.storageKey), bytes) }
             let cancel = try XCTUnwrap(fixture.chooser.cancel)
@@ -414,7 +423,7 @@ final class UnavailableLinkRoutingTests: XCTestCase {
         await waitForBrowserCondition { fixture.completed == 1 }
         XCTAssertEqual(fixture.launcher.opened.map(\.browser.appURL), [fixture.old.appURL, fixture.replacement.appURL])
         XCTAssertEqual(fixture.launcher.opened.map(\.mode), [.privateBrowsing, .privateBrowsing])
-        fixture.launcher.completions.forEach { $0(true); $0(false) }
+        fixture.launcher.completions.forEach { $0(.deliveryUnknown(.forwardProcessTimedOut)); $0(.failedBeforeDelivery(.destinationUnavailable)) }
         staleCancel()
         XCTAssertEqual(fixture.completed, 1)
         XCTAssertEqual(fixture.launcher.opened.count, 2)
@@ -445,7 +454,7 @@ final class UnavailableLinkRoutingTests: XCTestCase {
         fixture.defaults.set("unreadable", forKey: BrowserPreferences.storageKey)
         fixture.chooser.selection?(OpenDestination(browser: fixture.old, mode: .normal))
         XCTAssertTrue(fixture.launcher.opened.isEmpty)
-        XCTAssertEqual(fixture.chooser.primary?.title, "Open Settings")
+        XCTAssertEqual(fixture.chooser.primary?.title, "Copy Link and Open Settings")
         fixture.chooser.cancel?()
         XCTAssertEqual(fixture.completed, 1)
         XCTAssertEqual(fixture.defaults.string(forKey: BrowserPreferences.storageKey), "unreadable")
@@ -458,8 +467,10 @@ final class UnavailableLinkRoutingTests: XCTestCase {
         try fixture.removeOldExecutable()
         let router = URLRouter()
         var tasks: [Task<Void, Never>] = []
-        router.setHandler { link, completion in
-            tasks.append(fixture.coordinator.route(link) { fixture.completed += 1; completion() })
+        var requests: [RoutingRequest] = []
+        router.setHandler { request in
+            requests.append(request)
+            tasks.append(fixture.coordinator.route(request))
         }
         router.route(fixture.link)
         router.route(IncomingLink(url: URL(string: "https://other.example/second")!))
@@ -468,20 +479,21 @@ final class UnavailableLinkRoutingTests: XCTestCase {
         fixture.clock.advance(to: 2)
         await tasks[0].value
         XCTAssertEqual(tasks.count, 1)
-        let staleCancel = try XCTUnwrap(fixture.chooser.cancel)
+        let oldSelection = try XCTUnwrap(fixture.chooser.selection)
+        let staleCancel = { oldSelection(nil) }
         staleCancel()
         await waitForBrowserCondition { tasks.count == 2 }
         await tasks[1].value
-        XCTAssertEqual(fixture.chooser.presentations, 1)
-        XCTAssertEqual(fixture.completed, 1)
+        XCTAssertEqual(fixture.chooser.presentations, 2)
+        XCTAssertEqual(requests.filter(\.finished).count, 1)
         let scan = try XCTUnwrap(fixture.repository.discoveryTask)
         fixture.scanner.finish(0)
         _ = await scan.value
         staleCancel()
-        XCTAssertEqual(fixture.completed, 1)
+        XCTAssertEqual(requests.filter(\.finished).count, 1)
         XCTAssertTrue(fixture.launcher.opened.isEmpty)
         fixture.chooser.selection?(nil)
-        XCTAssertEqual(fixture.completed, 2)
+        XCTAssertEqual(requests.filter(\.finished).count, 2)
     }
 }
 
@@ -528,6 +540,7 @@ private final class DiscoveryRoutingFixture {
         let clock = clock
         coordinator = LinkRoutingCoordinator(
             browserRepository: repository, destinationLauncher: launcher, chooser: chooser,
+            activator: ImmediateTestActivator(),
             routingPreferencesStore: store, appLanguageStore: makeEnglishAppLanguageStore(),
             now: { clock.now }, schedule: clock.schedule, onOpenSettings: {}
         )
@@ -558,16 +571,23 @@ private final class DiscoveryChooser: BrowserChoosing {
     var message: String?
     var presentations = 0
 
-    func present(link: IncomingLink, destinations: [OpenDestination], recentBrowserID: Browser.ID?, routingHint: ChooserRoutingHint?, onCreateRule: ((String, OpenDestination) -> Void)?, completion: @escaping (OpenDestination?) -> Void) {
+    var isInFront = true
+    func bringToFront() { isInFront = true }
+    var rescan: (() -> Void)?
+
+    func present(link: IncomingLink, destinations: [OpenDestination], recentBrowserID: Browser.ID?, routingHint: ChooserRoutingHint?, onRescan: (() -> Void)?, onCreateRule: ((String, OpenDestination) -> Void)?, completion: @escaping (OpenDestination?) -> Void) {
         self.destinations = destinations
+        rescan = onRescan
         selection = completion
         presentations += 1
     }
 
-    func presentRecovery(message: String, source: LinkSource?, primaryAction: ChooserRecoveryAction, secondaryAction: ChooserRecoveryAction?, onCancel: @escaping @MainActor @Sendable () -> Void) {
+    func presentRecovery(link: IncomingLink, message: String, actions: [ChooserRecoveryAction], copyAndOpenSettings: ChooserRecoveryAction,
+                         onCancel: @escaping @MainActor @Sendable () -> Void) {
         self.message = message
-        primary = primaryAction
-        secondary = secondaryAction
+        let buttons = actions + [copyAndOpenSettings]
+        primary = buttons.first
+        secondary = buttons.dropFirst().first
         cancel = onCancel
     }
 }
@@ -576,13 +596,13 @@ private final class DiscoveryChooser: BrowserChoosing {
 private final class DiscoveryLauncher: DestinationLaunching {
     var opened: [OpenDestination] = []
     var results = [true]
-    var completions: [@MainActor @Sendable (Bool) -> Void] = []
-    func open(_ url: URL, in destination: OpenDestination, completion: @escaping @MainActor @Sendable (Bool) -> Void) {
+    var completions: [@MainActor @Sendable (LaunchOutcome) -> Void] = []
+    func open(_ url: URL, in destination: OpenDestination, token: LaunchToken, completion: @escaping @MainActor @Sendable (LaunchOutcome) -> Void) {
         opened.append(destination)
         completions.append(completion)
-        completion(results.isEmpty ? true : results.removeFirst())
+        completion((results.isEmpty || results.removeFirst()) ? .accepted(LaunchTargetInfo(bundleIdentifier: destination.browser.id, isColdLaunch: false))
+                   : .failedBeforeDelivery(.destinationUnavailable))
     }
-    func whenActivationSettles(_ completion: @escaping @MainActor @Sendable () -> Void) { completion() }
 }
 
 private final class DiscoveryEncoder { var fail = false }

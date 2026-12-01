@@ -3,10 +3,12 @@ import AppKit
 @MainActor
 struct ChooserRecoveryAction {
     let title: String
+    let isDefault: Bool
     let perform: @MainActor @Sendable () -> Void
 
-    init(title: String, perform: @escaping @MainActor @Sendable () -> Void) {
+    init(title: String, isDefault: Bool = false, perform: @escaping @MainActor @Sendable () -> Void) {
         self.title = title
+        self.isDefault = isDefault
         self.perform = perform
     }
 }
@@ -17,11 +19,13 @@ final class ChooserWindowController: NSObject, NSWindowDelegate {
     private let displayPanel: (NSPanel) -> Void
     private let screenGeometry: () -> (visibleFrame: NSRect, mouseLocation: NSPoint)
     private let mouseEvents: ChooserMouseEvents
+    private let isStatusItemClick: @MainActor (NSEvent) -> Bool
     private let now: () -> TimeInterval
-    private let pasteboard: NSPasteboard
+    private let pasteboard: any LinkCopyPasteboard
     private var clickMonitor: ChooserClickMonitor?
     private var panel: ChooserPanel?
     private var currentChooserView: ChooserView?
+    private weak var currentRecoveryView: ChooserRecoveryView?
     private var selectionCompletion: ((OpenDestination?) -> Void)?
     private var recoveryCancelHandler: (@MainActor @Sendable () -> Void)?
     private var isCompleting = false
@@ -41,16 +45,28 @@ final class ChooserWindowController: NSObject, NSWindowDelegate {
             )
         },
         mouseEvents: ChooserMouseEvents = ChooserMouseEvents(),
+        isStatusItemClick: @escaping @MainActor (NSEvent) -> Bool = { _ in false },
         now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
-        pasteboard: NSPasteboard = .general
+        pasteboard: any LinkCopyPasteboard = NSPasteboard.general
     ) {
         self.appLanguageStore = appLanguageStore
         self.displayPanel = displayPanel
         self.screenGeometry = screenGeometry
         self.mouseEvents = mouseEvents
+        self.isStatusItemClick = isStatusItemClick
         self.now = now
         self.pasteboard = pasteboard
         super.init()
+    }
+
+    var isInFront: Bool {
+        guard let panel else { return false }
+        return NSApp.isActive && (panel.isKeyWindow || panel.childWindows?.contains(where: \.isKeyWindow) == true)
+    }
+
+    func bringToFront() {
+        guard let panel else { return }
+        displayPanel(panel)
     }
 
     func present(
@@ -58,6 +74,7 @@ final class ChooserWindowController: NSObject, NSWindowDelegate {
         destinations: [OpenDestination],
         recentBrowserID: Browser.ID?,
         routingHint: ChooserRoutingHint? = nil,
+        onRescan: (() -> Void)? = nil,
         onCreateRule: ((String, OpenDestination) -> Void)? = nil,
         completion: @escaping (OpenDestination?) -> Void
     ) {
@@ -91,6 +108,14 @@ final class ChooserWindowController: NSObject, NSWindowDelegate {
             guard let self, let panel, self.panel === panel else { return }
             self.finish(with: nil)
         }
+        if let onRescan {
+            chooserView.onRescan = { [weak self, weak panel] in
+                guard let self, let panel, self.panel === panel else { return }
+                tearDownPanel()
+                selectionCompletion = nil
+                onRescan()
+            }
+        }
         if let onCreateRule {
             chooserView.onCreateRule = { [weak self, weak panel] host, destination in
                 guard let self, let panel, self.panel === panel else { return }
@@ -107,56 +132,45 @@ final class ChooserWindowController: NSObject, NSWindowDelegate {
     }
 
     func presentRecovery(
-        message: String,
-        source: LinkSource?,
-        primaryAction: ChooserRecoveryAction,
-        secondaryAction: ChooserRecoveryAction?,
+        link: IncomingLink, message: String, actions: [ChooserRecoveryAction], copyAndOpenSettings: ChooserRecoveryAction,
         onCancel: @escaping @MainActor @Sendable () -> Void
     ) {
         cancelCurrentPresentation()
-        selectionCompletion = nil
         recoveryCancelHandler = onCancel
-        let recoveryView = ChooserRecoveryView(
-            message: message,
-            source: source,
-            language: appLanguageStore.language,
-            primaryActionTitle: primaryAction.title,
-            secondaryActionTitle: secondaryAction?.title,
-            actionNeededAccessibilityDescription: appLanguageStore.text("Action needed")
-        )
-        let size = recoveryView.preferredSize
-        let panel = ChooserPanel(contentRect: NSRect(origin: .zero, size: size))
-        panel.keyHandler = { [weak self, weak panel] event in
-            guard event.keyCode == 53, let self, let panel, self.panel === panel else { return false }
-            self.finishRecovery(executing: onCancel)
-            return true
-        }
-        recoveryView.onPrimary = { [weak self, weak panel] in
-            guard let self, let panel, self.panel === panel else { return }
-            self.finishRecovery(executing: primaryAction.perform)
-        }
-        if let secondaryAction {
-            recoveryView.onSecondary = { [weak self, weak panel] in
+        let view = ChooserRecoveryView(link: link, message: message, language: appLanguageStore.language, pasteboard: pasteboard)
+        let panel = ChooserPanel(contentRect: .zero)
+        panel.autorecalculatesKeyViewLoop = false
+        func perform(_ action: @escaping @MainActor @Sendable () -> Void) -> () -> Void {
+            { [weak self, weak panel] in
                 guard let self, let panel, self.panel === panel else { return }
-                self.finishRecovery(executing: secondaryAction.perform)
+                self.finishRecovery(executing: action)
             }
         }
-
+        for action in actions {
+            view.addAction(action.title, isDefault: action.isDefault, perform: perform(action.perform))
+        }
+        let openSettings = perform(copyAndOpenSettings.perform)
+        view.addAction(copyAndOpenSettings.title, isDefault: copyAndOpenSettings.isDefault) { [weak self, weak panel, weak view] in
+            guard let self, let panel, self.panel === panel, let view else { return }
+            if view.titleView.copyLink() { openSettings() }
+        }
+        let cancel = perform(onCancel)
+        view.addAction(appLanguageStore.text("Cancel"), perform: cancel)
+        view.configureKeyboardFocusLoop()
+        panel.keyHandler = { [weak view] event in
+            view?.handleKeyDown(event) ?? false
+        }
+        panel.flagsChangedHandler = { [weak view] event in
+            view?.titleView.setOptionHeld(event.modifierFlags.contains(.option))
+            return false
+        }
         AppLog.chooser.info("Showing recovery action: \(message, privacy: .public)")
-        show(panel, contentView: recoveryView, size: size)
+        show(panel, contentView: view, size: view.fittingSize)
     }
 
     func windowDidResignKey(_ notification: Notification) {
-        guard !isCompleting, let window = notification.object as? NSWindow,
-              window === panel else { return }
-        if recoveryCancelHandler != nil {
-            cancelCurrentPresentation()
-        } else {
-            // An app can activate more than once while creating a Private window,
-            // even after its initial handoff settled. Only an actual outside click
-            // or explicit cancel may consume this chooser's pending link.
-            AppLog.chooser.info("Chooser lost key without a dismissal action; retaining URL")
-        }
+        guard !isCompleting, let window = notification.object as? NSWindow, window === panel else { return }
+        AppLog.chooser.info("Pending link retained after passive focus loss")
     }
 
     private func cancelCurrentPresentation() {
@@ -205,8 +219,11 @@ final class ChooserWindowController: NSObject, NSWindowDelegate {
             chooserView.onSelect = nil
             chooserView.onCancel = nil
             chooserView.onCreateRule = nil
+            chooserView.onRescan = nil
         }
         currentChooserView = nil
+        currentRecoveryView?.titleView.dismissPreview()
+        currentRecoveryView = nil
         panel?.keyHandler = nil
         panel?.flagsChangedHandler = nil
         panel?.orderOut(nil)
@@ -231,18 +248,14 @@ final class ChooserWindowController: NSObject, NSWindowDelegate {
         panel.alphaValue = 0
         self.panel = panel
         currentChooserView = contentView as? ChooserView
-        // 告诉 AppKit 从选择器开始，首次显示时沿用已设置的 Tab 顺序。
-        panel.initialFirstResponder = currentChooserView
+        currentRecoveryView = contentView as? ChooserRecoveryView
+        // Give the chooser initial focus so AppKit follows the configured Tab order when the panel first appears.
+        panel.initialFirstResponder = contentView
         isCompleting = false
 
-        if selectionCompletion != nil {
-            clickMonitor = ChooserClickMonitor(
-                panel: panel, events: mouseEvents, startedAt: now()
-            ) { [weak self, weak panel] in
-                guard let self, let panel, self.panel === panel else { return }
-                AppLog.chooser.info("Chooser dismissed by outside click")
-                self.cancelCurrentPresentation()
-            }
+        clickMonitor = ChooserClickMonitor(panel: panel, events: mouseEvents, startedAt: now(), isStatusItemClick: isStatusItemClick) { [weak self, weak panel] in
+            guard let self, let panel, self.panel === panel else { return }
+            self.cancelCurrentPresentation()
         }
         displayPanel(panel)
         panel.makeFirstResponder(contentView)
@@ -273,136 +286,125 @@ final class ChooserWindowController: NSObject, NSWindowDelegate {
 }
 
 private final class ChooserRecoveryView: NSVisualEffectView {
-    /// The source line's vertical footprint derives from LinkSourceView's shared
-    /// constants so the two panels cannot silently drift apart.
-    private static let baseHeight: CGFloat = 116
-    private static let messageToSourceSpacing: CGFloat = 6
+    let titleView: URLTitleView
+    private let stack = NSStackView()
+    private let feedback: NSTextField
+    private var buttons: [RecoveryButton] = []
+    private var defaultButton: RecoveryButton?
 
-    let preferredSize: NSSize
-    var onPrimary: (() -> Void)?
-    var onSecondary: (() -> Void)?
+    override var acceptsFirstResponder: Bool { true }
 
-    init(
-        message: String,
-        source: LinkSource?,
-        language: AppLanguage,
-        primaryActionTitle: String,
-        secondaryActionTitle: String?,
-        actionNeededAccessibilityDescription: String
-    ) {
-        // The source line answers "who triggered this" on an unexpected recovery
-        // panel; local-file opens carry no sender, so the panel keeps its compact size.
-        self.preferredSize = NSSize(
-            width: 360,
-            height: source == nil
-                ? Self.baseHeight
-                : Self.baseHeight + Self.messageToSourceSpacing + LinkSourceView.lineHeight
-        )
-        super.init(frame: NSRect(origin: .zero, size: preferredSize))
-        setup(
-            message: message,
-            source: source,
-            language: language,
-            primaryActionTitle: primaryActionTitle,
-            secondaryActionTitle: secondaryActionTitle,
-            actionNeededAccessibilityDescription: actionNeededAccessibilityDescription
-        )
-    }
-
-    required init?(coder: NSCoder) {
-        fatalError("init(coder:) has not been implemented")
-    }
-
-    private func setup(
-        message: String,
-        source: LinkSource?,
-        language: AppLanguage,
-        primaryActionTitle: String,
-        secondaryActionTitle: String?,
-        actionNeededAccessibilityDescription: String
-    ) {
+    init(link: IncomingLink, message: String, language: AppLanguage, pasteboard: any LinkCopyPasteboard) {
+        titleView = URLTitleView(displayURL: ChooserView.displayURL(for: link.url), fullURL: link.url.absoluteString,
+                                 showsInsecureHTTPWarning: ChooserView.showsInsecureHTTPWarning(for: link.url),
+                                 language: language, pasteboard: pasteboard)
+        feedback = NSTextField(wrappingLabelWithString: AppLanguageStore.localizedText("Could not copy the link. Try again.", for: language))
+        super.init(frame: .zero)
         material = .popover
         blendingMode = .behindWindow
         state = .active
-
-        let iconView = NSImageView(
-            image: NSImage(
-                systemSymbolName: "exclamationmark.triangle.fill",
-                accessibilityDescription: actionNeededAccessibilityDescription
-            ) ?? NSImage()
-        )
-        iconView.contentTintColor = .systemOrange
-        iconView.imageScaling = .scaleProportionallyUpOrDown
-        iconView.translatesAutoresizingMaskIntoConstraints = false
-
+        setAccessibilityElement(true)
+        setAccessibilityRole(.group)
+        setAccessibilityLabel(AppLanguageStore.localizedText("Action needed", for: language))
+        setAccessibilityValue(message)
         let label = NSTextField(wrappingLabelWithString: message)
         label.font = .systemFont(ofSize: 13, weight: .medium)
-        label.maximumNumberOfLines = 2
-        label.translatesAutoresizingMaskIntoConstraints = false
-
-        let primaryButton = NSButton(title: primaryActionTitle, target: self, action: #selector(runPrimaryAction))
-        primaryButton.bezelStyle = .rounded
-        primaryButton.keyEquivalent = "\r"
-        primaryButton.translatesAutoresizingMaskIntoConstraints = false
-
-        var buttons: [NSView] = []
-        if let secondaryActionTitle {
-            let secondaryButton = NSButton(
-                title: secondaryActionTitle,
-                target: self,
-                action: #selector(runSecondaryAction)
-            )
-            secondaryButton.bezelStyle = .rounded
-            buttons.append(secondaryButton)
+        label.preferredMaxLayoutWidth = 328
+        label.alignment = .center
+        stack.orientation = .vertical
+        stack.alignment = .centerX
+        stack.spacing = 6
+        stack.detachesHiddenViews = false
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(stack)
+        stack.addArrangedSubview(titleView)
+        if let source = link.source {
+            let sourceView = LinkSourceView(source: source, language: language)
+            stack.addArrangedSubview(sourceView)
+            sourceView.widthAnchor.constraint(equalTo: titleView.widthAnchor).isActive = true
+            sourceView.heightAnchor.constraint(equalToConstant: LinkSourceView.lineHeight).isActive = true
         }
-        buttons.append(primaryButton)
-
-        let buttonStack = NSStackView(views: buttons)
-        buttonStack.orientation = .horizontal
-        buttonStack.alignment = .centerY
-        buttonStack.distribution = .gravityAreas
-        buttonStack.spacing = 8
-        buttonStack.translatesAutoresizingMaskIntoConstraints = false
-
-        addSubview(iconView)
-        addSubview(label)
-        addSubview(buttonStack)
-
+        stack.addArrangedSubview(label)
+        feedback.textColor = .systemRed
+        feedback.font = .systemFont(ofSize: 12)
+        feedback.setAccessibilityIdentifier("recovery.copyFeedback")
+        // Reserve space so a failed write never moves the user's buttons.
+        feedback.isHidden = true
+        stack.addArrangedSubview(feedback)
+        titleView.onCopyResult = { [weak self] copied in
+            self?.updateCopyFeedback(copied: copied)
+        }
         NSLayoutConstraint.activate([
-            iconView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
-            iconView.topAnchor.constraint(equalTo: topAnchor, constant: 18),
-            iconView.widthAnchor.constraint(equalToConstant: 18),
-            iconView.heightAnchor.constraint(equalToConstant: 18),
-
-            label.leadingAnchor.constraint(equalTo: iconView.trailingAnchor, constant: 10),
-            label.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
-            label.topAnchor.constraint(equalTo: topAnchor, constant: 16),
-
-            buttonStack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
-            buttonStack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -14)
+            titleView.widthAnchor.constraint(equalToConstant: 328), titleView.heightAnchor.constraint(equalToConstant: 20),
+            label.widthAnchor.constraint(equalTo: titleView.widthAnchor),
+            stack.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 16),
+            stack.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -16),
+            stack.topAnchor.constraint(equalTo: topAnchor, constant: 14),
+            stack.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -14)
         ])
+    }
 
-        if let source {
-            let sourceView = LinkSourceView(source: source, language: language, alignment: .leading)
-            sourceView.translatesAutoresizingMaskIntoConstraints = false
-            addSubview(sourceView)
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
 
-            NSLayoutConstraint.activate([
-                sourceView.leadingAnchor.constraint(equalTo: label.leadingAnchor),
-                sourceView.trailingAnchor.constraint(lessThanOrEqualTo: trailingAnchor, constant: -16),
-                sourceView.topAnchor.constraint(equalTo: label.bottomAnchor, constant: Self.messageToSourceSpacing),
-                sourceView.heightAnchor.constraint(equalToConstant: LinkSourceView.lineHeight)
-            ])
+    func addAction(_ title: String, isDefault: Bool = false, perform: @escaping () -> Void) {
+        let button = RecoveryButton(title: title, perform: perform)
+        if isDefault {
+            defaultButton = button
+            button.keyEquivalent = "\r"
+        }
+        buttons.append(button)
+        stack.addArrangedSubview(button)
+    }
+
+    func configureKeyboardFocusLoop() {
+        let views: [NSView] = [self, titleView.copyButton, titleView.expandButton] + buttons
+        for (index, view) in views.enumerated() {
+            view.nextKeyView = views[(index + 1) % views.count]
+            (view as? ChooserActionButton)?.onKeyDown = { [weak self] in self?.handleKeyDown($0) ?? false }
         }
     }
 
-    @objc private func runPrimaryAction() {
-        onPrimary?()
+    func handleKeyDown(_ event: NSEvent) -> Bool {
+        if event.keyCode == ChooserKeyTranslator.escape {
+            if !titleView.dismissPreview() { buttons.last?.performClick(nil) }
+            return true
+        }
+        if ChooserKeyTranslator.isCommandConfirm(event.keyCode, command: event.modifierFlags.contains(.command)) {
+            defaultButton?.performClick(nil)
+            return true
+        }
+        guard event.modifierFlags.intersection([.command, .control, .option]).isEmpty else { return false }
+        if event.keyCode == ChooserKeyTranslator.tab {
+            titleView.dismissTemporaryPreview()
+            return false
+        }
+        guard ChooserKeyTranslator.isConfirm(event.keyCode) || event.keyCode == ChooserKeyTranslator.space else { return false }
+        let button = (window?.firstResponder as? ChooserActionButton) ?? defaultButton
+        button?.performClick(nil)
+        return true
     }
 
-    @objc private func runSecondaryAction() {
-        onSecondary?()
+    private func updateCopyFeedback(copied: Bool) {
+        feedback.isHidden = copied
+        guard !copied else { return }
+        NSAccessibility.post(element: self, notification: .announcementRequested,
+                             userInfo: [.announcement: feedback.stringValue, .priority: NSAccessibilityPriorityLevel.high.rawValue])
     }
+}
+
+private final class RecoveryButton: ChooserActionButton {
+    private let perform: () -> Void
+    init(title: String, perform: @escaping () -> Void) {
+        self.perform = perform
+        super.init(frame: .zero)
+        self.title = title
+        bezelStyle = .rounded
+        target = self
+        action = #selector(run)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    @objc private func run() { perform() }
 }
 
 private final class ChooserPanel: NSPanel {
@@ -437,7 +439,7 @@ private final class ChooserPanel: NSPanel {
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if ChooserKeyTranslator.isCommandConfirm(event.keyCode, command: event.modifierFlags.contains(.command)),
+        if ChooserKeyTranslator.isConfirm(event.keyCode),
            keyHandler?(event) == true { return true }
         return super.performKeyEquivalent(with: event)
     }

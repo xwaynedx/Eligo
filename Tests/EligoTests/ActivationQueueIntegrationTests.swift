@@ -14,7 +14,6 @@ final class ActivationQueueIntegrationTests: XCTestCase {
                 if warm {
                     fixture.system.application = ControlledActivationApplication()
                     fixture.system.application?.isActive = true
-                    fixture.system.isSourceActive = false
                 }
                 fixture.enqueue(count)
                 for index in 0..<count {
@@ -44,7 +43,7 @@ final class ActivationQueueIntegrationTests: XCTestCase {
                     XCTAssertEqual(fixture.completed, index + 1)
                     XCTAssertEqual(fixture.gecko.deliveredURLs.count, index + 1)
                     fixture.system.application?.isActive = true
-                    fixture.system.isSourceActive = false
+                    await nextMainTurn()
                 }
                 XCTAssertEqual(fixture.completed, count)
                 XCTAssertEqual(fixture.gecko.deliveredURLs, (1...count).map { "https://example.com/\($0)" })
@@ -64,7 +63,6 @@ final class ActivationQueueIntegrationTests: XCTestCase {
                 if warm {
                     fixture.system.application = ControlledActivationApplication()
                     fixture.system.application?.isActive = true
-                    fixture.system.isSourceActive = false
                 }
                 fixture.enqueue(count)
                 await fixture.routeTasks[0].value
@@ -75,6 +73,7 @@ final class ActivationQueueIntegrationTests: XCTestCase {
                     fixture.clock.advance(to: 0.35)
                     fixture.confirmFocus()
                 }
+                await nextMainTurn()
                 XCTAssertEqual(fixture.routeTasks.count, 2)
                 guard fixture.routeTasks.count == 2 else { continue }
 
@@ -96,8 +95,8 @@ final class ActivationQueueIntegrationTests: XCTestCase {
                     XCTAssertNotNil(view.onCancel)
                     guard fixture.completed == index else { break }
                     fixture.system.application?.isActive = true
-                    fixture.system.isSourceActive = false
                     view.onSelect?(fixture.privateDestination)
+                    await nextMainTurn()
                 }
                 XCTAssertEqual(fixture.completed, count)
                 XCTAssertEqual(fixture.gecko.deliveredURLs, (1...count).map { "https://example.com/\($0)" })
@@ -112,7 +111,6 @@ final class ActivationQueueIntegrationTests: XCTestCase {
             for count in [2, 3] {
                 let fixture = try ActivationQueueFixture()
                 defer { fixture.cleanup() }
-                fixture.system.isSourceActive = false
                 fixture.system.application = ControlledActivationApplication()
                 fixture.enqueue(count)
                 await fixture.routeTasks[0].value
@@ -123,6 +121,7 @@ final class ActivationQueueIntegrationTests: XCTestCase {
 
                 fixture.system.application?.isActive = true
                 fixture.clock.advanceAfterMainThreadBlock(to: 3)
+                await nextMainTurn()
                 XCTAssertEqual(fixture.routeTasks.count, 2)
                 guard fixture.routeTasks.count == 2 else { continue }
                 await fixture.routeTasks[1].value
@@ -148,69 +147,88 @@ final class ActivationQueueIntegrationTests: XCTestCase {
         }
     }
 
-    func testUnboundProcessNotificationsCannotConsumeLaterLinks() async throws {
+    func testKnownChildPIDIgnoresOtherProcessNotificationsAndLateCallbacks() async throws {
         for count in [2, 3] {
-            for earlyResult: ApplicationActivationResult? in [nil, .timedOut, .cancelled] {
-                for wrongProcessExited in [false, true] {
-                    let fixture = try ActivationQueueFixture()
-                    defer { fixture.cleanup() }
-                    fixture.enqueue(count)
-                    await fixture.routeTasks[0].value
-                    try fixture.chooserView(0).onSelect?(fixture.privateDestination)
-                    let staleObservers = Array(fixture.system.observers.values)
-                    let staleTicks = fixture.clock.scheduled.map(\.action)
-                    if earlyResult == .timedOut { fixture.clock.advance(to: 2) }
-                    if earlyResult == .cancelled { fixture.launcher.cancelPendingActivations() }
-                    let wrongEvent: ApplicationActivationEvent = wrongProcessExited
-                        ? .terminated(bundleIdentifier: fixture.browser.bundleIdentifier, processIdentifier: 99)
-                        : .activated(bundleIdentifier: fixture.browser.bundleIdentifier, processIdentifier: 99)
-                    for _ in 0..<2 {
-                        fixture.system.emit(wrongEvent)
-                        fixture.system.emit(.sourceDeactivated)
-                    }
-                    await fixture.routeTasks.last?.value
-                    XCTAssertEqual(fixture.routeTasks.count, 1)
-                    XCTAssertEqual(fixture.panels.count, 1)
-                    XCTAssertEqual(fixture.completed, 0)
-                    XCTAssertEqual(fixture.gecko.deliveredURLs.count, 1)
-                    XCTAssertTrue(fixture.workspace.deliveredURLs.isEmpty)
-
-                    fixture.system.application = ControlledActivationApplication()
-                    fixture.system.emit(wrongEvent) // Discovery binds 42, not this notification's 99.
-                    fixture.system.emit(.sourceDeactivated)
-                    XCTAssertEqual(fixture.routeTasks.count, 1)
-                    fixture.confirmFocus()
-                    // Avoid an out-of-bounds crash if a regression stalls resumption.
-                    XCTAssertEqual(fixture.routeTasks.count, 2)
-                    guard fixture.routeTasks.count == 2 else { continue }
-                    await fixture.routeTasks[1].value
-                    XCTAssertEqual(fixture.panels.count, 2)
-                    XCTAssertEqual(fixture.completed, 1)
-                    XCTAssertEqual(fixture.repository.recentBrowserIdentifier, fixture.browser.id)
-                    XCTAssertTrue(fixture.system.observers.isEmpty)
-                    XCTAssertTrue(fixture.clock.scheduled.allSatisfy { fixture.clock.cancelled.contains($0.id) })
-                    staleObservers.forEach { $0(wrongEvent) }
-                    staleTicks.forEach { $0() }
-                    fixture.confirmFocus()
-                    XCTAssertEqual(fixture.completed, 1)
-                    XCTAssertEqual(fixture.system.application?.activationCount, 0)
-
-                    fixture.system.application?.isActive = true
-                    let second = try fixture.chooserView(1)
-                    second.onSelect?(OpenDestination(browser: fixture.browser, mode: .normal))
-                    XCTAssertEqual(fixture.workspace.deliveredURLs, [URL(string: "https://example.com/2")!])
-                    if count == 3 {
-                        await fixture.routeTasks[2].value
-                        second.onCancel?()
-                        staleObservers.forEach { $0(wrongEvent) }
-                        XCTAssertEqual(fixture.completed, 2)
-                        try fixture.chooserView(2).onCancel?()
-                    }
-                    XCTAssertEqual(fixture.completed, count)
-                    XCTAssertEqual(fixture.gecko.deliveredURLs.count, 1)
+            for wrong in [ApplicationActivationEvent.activated(bundleIdentifier: "org.mozilla.firefox", processIdentifier: 99),
+                          .terminated(bundleIdentifier: "org.mozilla.firefox", processIdentifier: 99)] {
+                let f = try ActivationQueueFixture()
+                defer { f.cleanup() }
+                f.enqueue(count)
+                await f.routeTasks[0].value
+                try f.chooserView(0).onSelect?(f.privateDestination)
+                let staleObservers = Array(f.system.observers.values)
+                let staleTicks = f.clock.scheduled.map(\.action)
+                f.system.emit(wrong)
+                f.clock.advance(to: 2)
+                f.system.emit(wrong)
+                XCTAssertEqual(f.routeTasks.count, 1)
+                XCTAssertEqual(f.panels.count, 1)
+                XCTAssertEqual(f.completed, 0)
+                XCTAssertEqual(f.gecko.deliveredURLs.count, 1)
+                f.system.application = ControlledActivationApplication()
+                f.system.emit(wrong)
+                XCTAssertEqual(f.routeTasks.count, 1)
+                f.confirmFocus()
+                await nextMainTurn()
+                let next = try XCTUnwrap(f.routeTasks.dropFirst().first)
+                await next.value
+                XCTAssertEqual(f.panels.count, 2)
+                XCTAssertEqual(f.completed, 1)
+                XCTAssertTrue(f.system.observers.isEmpty)
+                XCTAssertTrue(f.clock.scheduled.allSatisfy { f.clock.cancelled.contains($0.id) })
+                staleObservers.forEach { $0(wrong) }
+                staleTicks.forEach { $0() }
+                f.confirmFocus()
+                XCTAssertEqual(f.completed, 1)
+                f.system.application?.isActive = true
+                try f.chooserView(1).onSelect?(OpenDestination(browser: f.browser, mode: .normal))
+                XCTAssertEqual(f.workspace.deliveredURLs.map(\.absoluteString), ["https://example.com/2"])
+                if count == 3 {
+                    await nextMainTurn()
+                    await f.routeTasks[2].value
+                    staleObservers.forEach { $0(wrong) }
+                    XCTAssertEqual(f.completed, 2)
+                    try f.chooserView(2).onCancel?()
                 }
+                XCTAssertEqual(f.completed, count)
+                XCTAssertEqual(f.gecko.deliveredURLs.count, 1)
             }
         }
+    }
+
+    func testUnboundNormalLaunchAndSourceResignationKeepNextRouteOutOfTheNotification() async throws {
+        let f = try ActivationQueueFixture()
+        defer { f.cleanup() }
+        f.system.isSourceActive = true
+        f.enqueue(2)
+        await f.routeTasks[0].value
+        try f.chooserView(0).onSelect?(OpenDestination(browser: f.browser, mode: .normal))
+        let first = try XCTUnwrap(f.router.activeRequestID)
+        f.system.emit(.activated(bundleIdentifier: f.browser.id, processIdentifier: 99))
+        f.system.emit(.terminated(bundleIdentifier: f.browser.id, processIdentifier: 99))
+        guard case .settlingActivation = f.router.phase else { return XCTFail("Unbound notifications must not settle delivery") }
+        f.system.application = ControlledActivationApplication()
+        f.system.emit(.changed)
+        f.confirmFocus()
+        f.clock.advance(to: 2.1)
+        XCTAssertEqual(f.completed, 0)
+        f.system.isSourceActive = false
+        f.system.emit(.changed)
+        XCTAssertEqual(f.completed, 1)
+        XCTAssertTrue(f.system.observers.isEmpty)
+        f.router.route(IncomingLink(url: URL(string: "https://example.com/3")!))
+        XCTAssertEqual(f.router.activeRequestID, first)
+        XCTAssertEqual(f.routeTasks.count, 1)
+        XCTAssertEqual(f.router.pendingCount, 2)
+        await nextMainTurn()
+        let second = try XCTUnwrap(f.routeTasks.dropFirst().first)
+        await second.value
+        XCTAssertEqual(f.requests.last?.link.url.lastPathComponent, "2")
+        try f.chooserView(1).onCancel?()
+        await f.routeTasks[2].value
+        XCTAssertEqual(f.requests.last?.link.url.lastPathComponent, "3")
+        try f.chooserView(2).onCancel?()
+        XCTAssertEqual(f.workspace.deliveredURLs.count, 1)
     }
 
     func testAutomaticRoutesCannotOverlapUnsettledActivationForTheSameProcess() async throws {
@@ -236,6 +254,7 @@ final class ActivationQueueIntegrationTests: XCTestCase {
         fixture.system.application?.isActive = true
         fixture.confirmFocus()
         await fixture.routeTasks.last?.value
+        await nextMainTurn()
         await fixture.routeTasks.last?.value
         XCTAssertEqual(fixture.gecko.deliveredURLs.count, 2)
         XCTAssertEqual(fixture.system.application?.activationCount, 1)
@@ -261,6 +280,7 @@ final class ActivationQueueIntegrationTests: XCTestCase {
             XCTAssertEqual(fixture.panels.count, 1)
             fixture.clock.advance(to: 0.4)
             fixture.confirmFocus()
+            await nextMainTurn()
             await fixture.routeTasks[1].value
             XCTAssertEqual(fixture.displayTimes, [0, 0.4])
             XCTAssertEqual(fixture.repository.recentBrowserIdentifier, fixture.browser.id)
@@ -272,11 +292,11 @@ final class ActivationQueueIntegrationTests: XCTestCase {
             XCTAssertEqual(fixture.system.application?.activationCount, 1)
             // The second link can still make its own explicit selection.
             fixture.system.application?.isActive = true
-            fixture.system.isSourceActive = false
             let second = try fixture.chooserView(1)
             second.onSelect?(OpenDestination(browser: fixture.browser, mode: .normal))
             XCTAssertEqual(fixture.workspace.deliveredURLs, [URL(string: "https://example.com/2")!])
             if count == 3 {
+                await nextMainTurn()
                 await fixture.routeTasks[2].value
                 XCTAssertEqual(fixture.panels.count, 3)
                 second.onCancel?() // Old callbacks cannot consume link 3.
@@ -287,34 +307,38 @@ final class ActivationQueueIntegrationTests: XCTestCase {
         }
     }
 
-    func testTimeoutAndCancellationKeepNextPresentationHiddenUntilLateSystemEvent() async throws {
-        for cancel in [false, true] {
-            let fixture = try ActivationQueueFixture()
-            defer { fixture.cleanup() }
-            fixture.system.application = ControlledActivationApplication()
-            fixture.enqueue(3)
-            await fixture.routeTasks[0].value
-            try fixture.chooserView(0).onSelect?(fixture.privateDestination)
-            if cancel { fixture.launcher.cancelPendingActivations() }
-            fixture.clock.advance(to: 2)
-            XCTAssertEqual(fixture.routeTasks.count, 1)
-            XCTAssertEqual(fixture.completed, 0) // Router retains ownership despite launch completion.
-            XCTAssertEqual(fixture.panels.count, 1) // Request ID alone would not protect a shown panel.
-            XCTAssertEqual(fixture.gecko.deliveredURLs.count, 1)
-            XCTAssertEqual(fixture.repository.recentBrowserIdentifier, fixture.browser.id)
-            fixture.clock.advance(to: 5)
-            fixture.confirmFocus()
-            await fixture.routeTasks[1].value
-            XCTAssertEqual(fixture.displayTimes, [0, 5])
-            XCTAssertEqual(fixture.system.application?.activationCount, 1)
-            fixture.confirmFocus() // Duplicate/late events cannot cancel link 2.
-            XCTAssertEqual(fixture.completed, 1)
-            fixture.mouse.globalHandlers.last?(fixture.mouse.click(at: fixture.clock.now + 1))
-            await fixture.routeTasks[2].value
-            XCTAssertEqual(fixture.panels.count, 3)
-            try fixture.chooserView(2).onCancel?()
-            XCTAssertEqual(fixture.completed, 3)
-            XCTAssertEqual(fixture.gecko.deliveredURLs.count, 1)
+    func testCeilingAndManualReleaseShowNextChooserWithoutWaitingForLateSystemEvents() async throws {
+        for manual in [false, true] {
+            let f = try ActivationQueueFixture()
+            defer { f.cleanup() }
+            f.system.application = ControlledActivationApplication()
+            f.enqueue(3)
+            await f.routeTasks[0].value
+            try f.chooserView(0).onSelect?(f.privateDestination)
+            guard case let .settlingActivation(token) = f.router.phase else { return XCTFail("Expected activation") }
+            XCTAssertEqual(f.router.pendingCount, 2)
+            f.clock.advance(to: 2)
+            XCTAssertEqual(f.completed, 0)
+            XCTAssertEqual(f.panels.count, 1)
+            XCTAssertEqual(f.gecko.deliveredURLs.count, 1)
+            XCTAssertNil(f.repository.recentBrowserIdentifier)
+            if manual { f.activator.releaseManually(token: token) }
+            else { f.clock.advance(to: 5) }
+            XCTAssertEqual(f.repository.recentBrowserIdentifier, f.browser.id)
+            let next = try XCTUnwrap(f.routeTasks.dropFirst().first)
+            await next.value
+            XCTAssertEqual(f.displayTimes, [0, manual ? 2 : 5])
+            XCTAssertEqual(f.system.application?.activationCount, 1)
+            f.confirmFocus()
+            f.chooser.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification, object: f.panels[1]))
+            XCTAssertEqual(f.completed, 1)
+            XCTAssertEqual(f.router.pendingCount, 1)
+            f.activator.releaseManually(token: token)
+            f.mouse.globalHandlers.last?(f.mouse.click(at: f.clock.now + 1))
+            await f.routeTasks[2].value
+            try f.chooserView(2).onCancel?()
+            XCTAssertEqual(f.completed, 3)
+            XCTAssertEqual(f.gecko.deliveredURLs.count, 1)
         }
     }
 
@@ -338,12 +362,16 @@ final class ActivationQueueIntegrationTests: XCTestCase {
                 XCTAssertEqual(fixture.routeTasks.count, 1)
                 fixture.system.emit(.terminated(bundleIdentifier: fixture.browser.bundleIdentifier, processIdentifier: target.processIdentifier))
             }
+            guard case let .awaitingUser(context) = fixture.router.phase else { return XCTFail("Early exit must preserve the URL") }
+            XCTAssertEqual(context.surface, .recovery)
+            XCTAssertEqual(fixture.completed, 0)
+            fixture.mouse.globalHandlers.last?(fixture.mouse.click(at: fixture.clock.now + 1))
             let second = try XCTUnwrap(fixture.routeTasks.dropFirst().first)
             await second.value
             XCTAssertEqual(other.activationCount, 0)
             XCTAssertEqual(target.activationCount, alreadyExited ? 0 : 1)
             XCTAssertEqual(fixture.workspace.deliveredURLs.map(\.absoluteString), ["https://example.com/1"])
-            try fixture.chooserView(1).onCancel?()
+            try fixture.chooserView(2).onCancel?()
             XCTAssertEqual(fixture.completed, 2)
         }
     }
@@ -355,7 +383,6 @@ final class ActivationQueueIntegrationTests: XCTestCase {
             if warm {
                 fixture.system.application = ControlledActivationApplication()
                 fixture.system.application?.isActive = true
-                fixture.system.isSourceActive = false
             }
             fixture.enqueue(2)
             await fixture.routeTasks[0].value
@@ -372,6 +399,7 @@ final class ActivationQueueIntegrationTests: XCTestCase {
                 fixture.system.application = ControlledActivationApplication()
                 fixture.confirmFocus()
             }
+            await nextMainTurn()
             XCTAssertEqual(fixture.routeTasks.count, 2)
             let nextTask = try XCTUnwrap(fixture.routeTasks.dropFirst().first)
             await nextTask.value
@@ -380,6 +408,333 @@ final class ActivationQueueIntegrationTests: XCTestCase {
             try fixture.chooserView(1).onCancel?()
             XCTAssertEqual(fixture.completed, 2)
         }
+    }
+
+    func testMissingWorkspaceCallbackAndLateSuccessCannotResendOrConsumeQueuedLink() async throws {
+        let f = try ActivationQueueFixture()
+        defer { f.cleanup() }
+        f.workspace.withhold = true
+        f.enqueue(2)
+        await f.routeTasks[0].value
+        let destination = OpenDestination(browser: f.browser, mode: .normal)
+        try f.chooserView(0).onSelect?(destination)
+        guard case let .launching(first) = f.router.phase else { return XCTFail("Expected launch") }
+        f.clock.advance(to: 4)
+        guard case let .awaitingUser(context) = f.router.phase else { return XCTFail("Expected recovery") }
+        XCTAssertEqual(context.surface, .recovery)
+        let recovery = try XCTUnwrap(f.panels.last)
+        XCTAssertNotNil(findLabel(containing: "Firefox opened the link in Normal mode", in: recovery.contentView))
+        XCTAssertEqual(findButton("Open Again", in: recovery.contentView)?.keyEquivalent, "")
+        XCTAssertEqual(findButton("Choose Another Browser", in: recovery.contentView)?.keyEquivalent, "\r")
+        XCTAssertNotNil(findButton("Copy Link and Open Settings", in: recovery.contentView))
+        f.workspace.replies[0](.success(.current))
+        f.clock.advance(to: 40)
+        XCTAssertEqual(f.workspace.deliveredURLs.count, 1)
+        XCTAssertEqual(f.completed, 0)
+        XCTAssertEqual(f.panels.count, 2)
+        try XCTUnwrap(findButton("Open Again", in: recovery.contentView)).performClick(nil)
+        guard case let .launching(second) = f.router.phase else { return XCTFail("Expected explicit new launch") }
+        XCTAssertNotEqual(first, second)
+        f.workspace.replies[1](.success(nil))
+        guard case .settlingActivation = f.router.phase else { return XCTFail("Expected independent activation") }
+        f.clock.advance(to: 44)
+        guard case .settlingActivation = f.router.phase else { return XCTFail("Consumed launch timer must not reopen recovery") }
+        f.clock.advance(to: 45)
+        let next = try XCTUnwrap(f.routeTasks.dropFirst().first)
+        await next.value
+        f.workspace.replies[0](.success(nil))
+        f.workspace.replies[1](.success(nil))
+        XCTAssertEqual(f.completed, 1)
+        XCTAssertEqual(f.workspace.deliveredURLs.map(\.absoluteString), Array(repeating: "https://example.com/1", count: 2))
+        try f.chooserView(2).onCancel?()
+        XCTAssertEqual(f.completed, 2)
+    }
+
+    func testUnknownDeliveryReturnChoosesAnotherBrowserWithoutResending() async throws {
+        for modifiers: NSEvent.ModifierFlags in [[], .command] {
+            let f = try ActivationQueueFixture()
+            defer { f.cleanup() }
+            f.workspace.withhold = true
+            f.enqueue(2)
+            await f.routeTasks[0].value
+            let requestID = f.router.activeRequestID
+            try f.chooserView(0).onSelect?(OpenDestination(browser: f.browser, mode: .normal))
+            f.clock.advance(to: 4)
+            let recovery = try XCTUnwrap(f.panels.last)
+            recovery.sendEvent(chooserKeyEvent(keyCode: 36, characters: "\r", modifiers: modifiers, windowNumber: recovery.windowNumber))
+            XCTAssertEqual(f.router.activeRequestID, requestID)
+            XCTAssertEqual(f.router.pendingCount, 1)
+            XCTAssertEqual(f.workspace.deliveredURLs.count, 1)
+            XCTAssertEqual(f.completed, 0)
+            try f.chooserView(2).onCancel?()
+            await f.routeTasks[1].value
+            try f.chooserView(3).onCancel?()
+        }
+    }
+
+    func testDelayedWorkspaceDeliveryKeepsRecoveryAndOnlyOpenAgainDeliversTwice() async throws {
+        let native = try await makeWorkspaceForwardingFixture(showsWindows: true)
+        let started = try await openWorkspaceFixture(native.appURL, arguments: [], newInstance: false)
+        let recipient = try XCTUnwrap(started.get())
+        _ = try await native.record(for: recipient)
+        let file = native.appURL.deletingLastPathComponent().appendingPathComponent("late.html")
+        try Data("<title>Late delivery</title>".utf8).write(to: file)
+        let browser = Browser(name: "Workspace Forwarding Fixture", bundleIdentifier: native.bundleIdentifier, appURL: native.appURL, priority: 0)
+        let f = try ActivationQueueFixture(browser: browser)
+        defer { f.panels.forEach { $0.orderOut(nil) }; f.cleanup() }
+        f.displaysWindows = true
+        f.activator = NSRunningApplicationActivator()
+        let workspace = NSWorkspaceOpener()
+        var submissions = 0
+        var holdFirstReply = true
+        var releaseReply: (() -> Void)?
+        let delayedReply = NSWorkspaceOpener(openURLRequest: { urls, appURL, _, reply in
+            submissions += 1
+            let first = submissions == 1
+            workspace.openURLs(urls, withApplicationAt: appURL) { result in
+                if first && holdFirstReply { releaseReply = { reply(result) } }
+                else { reply(result) }
+            }
+        })
+        f.launcher = BrowserLauncher(workspace: delayedReply)
+        f.router.route(IncomingLink(url: file))
+        f.router.route(IncomingLink(url: URL(string: "https://example.com/next")!))
+        await f.routeTasks[0].value
+        let firstID = try XCTUnwrap(f.router.activeRequestID)
+
+        // Suspend only this test's registered recipient. LaunchServices receives the real open immediately.
+        let pid = recipient.processIdentifier
+        guard kill(pid, SIGSTOP) == 0 else { return XCTFail("Could not suspend fixture PID \(pid)") }
+        var suspended = true
+        defer { if suspended { kill(pid, SIGCONT) } }
+        let start = ContinuousClock.now
+        try f.chooserView(0).onSelect?(OpenDestination(browser: browser, mode: .normal))
+        let recovered = try await waitUntil(timeout: 7) {
+            if case let .awaitingUser(context) = f.router.phase { return context.surface == .recovery }
+            return false
+        }
+        XCTAssertTrue(recovered)
+        XCTAssertGreaterThanOrEqual(start.duration(to: .now), .seconds(4))
+        let panel = try XCTUnwrap(f.panels.last)
+        let again = try XCTUnwrap(findButton("Open Again", in: panel.contentView))
+        guard kill(pid, SIGCONT) == 0 else { return XCTFail("Could not resume fixture PID \(pid)") }
+        suspended = false
+        holdFirstReply = false
+        releaseReply?()
+        let firstReceipt = try await native.receivedURLs(for: recipient)
+        XCTAssertEqual(firstReceipt.map { $0.resolvingSymlinksInPath() }, [file.resolvingSymlinksInPath()])
+        let becameFrontmost = try await waitUntil(timeout: 4) { NSWorkspace.shared.frontmostApplication?.processIdentifier == pid }
+        XCTAssertTrue(becameFrontmost, "Frontmost PID \(NSWorkspace.shared.frontmostApplication?.processIdentifier ?? -1), receiver \(pid), policy \(recipient.activationPolicy.rawValue)")
+        XCTAssertTrue(panel.isVisible)
+        XCTAssertFalse(panel.isKeyWindow)
+        XCTAssertTrue(f.panels.last === panel)
+        XCTAssertEqual(f.router.activeRequestID, firstID)
+        XCTAssertEqual(f.router.pendingCount, 1)
+        guard case let .awaitingUser(context) = f.router.phase, context.surface == .recovery else {
+            return XCTFail("Late delivery must preserve the same recovery")
+        }
+        XCTAssertNil(f.repository.recentBrowserIdentifier)
+        XCTAssertEqual(submissions, 1)
+        again.performClick(nil)
+        let receipts = try await native.receivedURLs(for: recipient, count: 2)
+        XCTAssertEqual(receipts.map { $0.resolvingSymlinksInPath() }, Array(repeating: file.resolvingSymlinksInPath(), count: 2))
+        let advanced = try await waitUntil(timeout: 5) { f.routeTasks.count == 2 }
+        XCTAssertTrue(advanced)
+        let next = try XCTUnwrap(f.routeTasks.dropFirst().first)
+        await next.value
+        XCTAssertEqual(submissions, 2)
+        XCTAssertEqual(f.completed, 1)
+        XCTAssertEqual(f.repository.recentBrowserIdentifier, browser.id)
+        try f.chooserView(2).onCancel?()
+        XCTAssertEqual(f.completed, 2)
+    }
+
+    func testColdChildExitShowsUnknownRecoveryOnlyWhenNoInstanceTakesOver() async throws {
+        for before in [true, false] {
+            for (survivor, record, diagnostic) in [(false, ProcessTerminationRecord(reason: .exit, status: 0), nil as String?),
+                                                  (true, .init(reason: .exit, status: 0), nil),
+                                                  (false, .init(reason: .exit, status: 27), "Exit code 27."),
+                                                  (false, .init(reason: .uncaughtSignal, status: 9), "Terminated by signal 9.")] {
+                let f = try ActivationQueueFixture()
+                defer { f.cleanup() }
+                let observation = ColdLaunchProcessObservation()
+                f.gecko.observation = observation
+                if survivor {
+                    f.system.application = ControlledActivationApplication(processIdentifier: 89)
+                    f.system.application?.isActive = true
+                }
+                if before { observation.record(record) }
+                f.enqueue(2)
+                await f.routeTasks[0].value
+                try f.chooserView(0).onSelect?(f.privateDestination)
+                if !before { observation.record(record) }
+                if !survivor {
+                    guard case let .awaitingUser(context) = f.router.phase else { return XCTFail("Expected unknown delivery") }
+                    XCTAssertEqual(context.surface, .recovery)
+                    XCTAssertEqual(f.completed, 0)
+                    XCTAssertNotNil(findButton("Open Again", in: f.panels.last?.contentView))
+                    XCTAssertNil(f.repository.recentBrowserIdentifier)
+                    XCTAssertNotNil(findLabel(containing: "Firefox opened the link in Private mode", in: f.panels.last?.contentView))
+                    if let diagnostic {
+                        let label = findLabel(containing: diagnostic, in: f.panels.last?.contentView)
+                        XCTAssertNotNil(label)
+                    }
+                    try XCTUnwrap(findButton("Cancel", in: f.panels.last?.contentView)).performClick(nil)
+                }
+                await nextMainTurn()
+                await f.routeTasks.last?.value
+                XCTAssertEqual(f.completed, 1)
+                XCTAssertEqual(f.gecko.deliveredURLs.count, 1)
+                try f.chooserView(survivor ? 1 : 2).onCancel?()
+                XCTAssertEqual(f.completed, 2)
+            }
+        }
+    }
+
+    func testCopyAndOpenSettingsRequiresASuccessfulWriteAndAllowsReentrantLink() async throws {
+        let f = try ActivationQueueFixture()
+        defer { f.cleanup() }
+        let firstURL = "https://example.com/1"
+        var opened = 0
+        f.settingsOpened = {
+            XCTAssertEqual(f.board.pasteboard.string(forType: .string), firstURL)
+            XCTAssertEqual(f.completed, 0)
+            opened += 1
+            f.router.route(IncomingLink(url: URL(string: "https://help.example/")!))
+        }
+        f.gecko.succeeds = false
+        f.enqueue(1)
+        await f.routeTasks[0].value
+        try f.chooserView(0).onSelect?(f.privateDestination)
+        let recovery = try XCTUnwrap(f.panels.last)
+        let settings = try XCTUnwrap(findButton("Copy Link and Open Settings", in: recovery.contentView))
+        let id = try XCTUnwrap(f.router.activeRequestID)
+        let warning = try XCTUnwrap(findLabel(containing: "Could not copy the link", in: recovery.contentView))
+        XCTAssertTrue(warning.isHidden)
+        f.board.rejectWrite = true
+        settings.performClick(nil)
+        XCTAssertEqual(opened, 0)
+        XCTAssertEqual(f.router.activeRequestID, id)
+        guard case let .awaitingUser(context) = f.router.phase else { return XCTFail("Copy failure must retain recovery") }
+        XCTAssertEqual(context.surface, .recovery)
+        XCTAssertTrue(f.panels.last === recovery)
+        XCTAssertFalse(warning.isHidden)
+        f.board.rejectWrite = false
+        let copyButton = try XCTUnwrap(findButton("chooser.copyLink", in: recovery.contentView))
+        copyButton.performClick(nil)
+        XCTAssertEqual(f.board.pasteboard.string(forType: .string), firstURL)
+        XCTAssertTrue(warning.isHidden)
+        XCTAssertEqual(f.router.activeRequestID, id)
+        XCTAssertEqual(opened, 0)
+        settings.performClick(nil)
+        XCTAssertEqual(opened, 1)
+        XCTAssertEqual(f.completed, 1)
+        let next = try XCTUnwrap(f.routeTasks.dropFirst().first)
+        await next.value
+        XCTAssertEqual(f.requests.last?.link.url.host, "help.example")
+        XCTAssertNotEqual(f.router.activeRequestID, id)
+        f.board.pasteboard.clearContents()
+        f.board.pasteboard.setString("new clipboard value", forType: .string)
+        settings.performClick(nil)
+        XCTAssertEqual(f.board.pasteboard.string(forType: .string), "new clipboard value")
+        XCTAssertEqual(opened, 1)
+        try f.chooserView(2).onCancel?()
+        XCTAssertEqual(f.completed, 2)
+        f.settingsOpened = nil
+    }
+
+    func testMenuActionsFollowLiveRequestSurfaceAndRejectStaleActivationToken() async throws {
+        let f = try ActivationQueueFixture()
+        defer { f.cleanup() }
+        let controller = MenuBarController(onOpenSettings: {}, onRescanBrowsers: {}, onHelpSetDefaultBrowser: {},
+            onOpenAbout: {}, onShowWelcomeGuide: {}, routingPreferencesStore: f.routingPreferences,
+            appLanguageStore: makeEnglishAppLanguageStore(), router: f.router, activator: f.activator, onQuit: {})
+        let menu = controller.menu
+        let stop = "Stop Waiting for Browser Activation and Continue"
+        let recall = "Return to Pending Link"
+        f.enqueue(3)
+        await f.routeTasks[0].value
+        controller.menuNeedsUpdate(menu)
+        XCTAssertNotNil(menu.item(withTitle: "2 links waiting"))
+        XCTAssertNil(menu.item(withTitle: stop))
+        let returnItem = try XCTUnwrap(menu.item(withTitle: recall))
+        menu.performActionForItem(at: menu.index(of: returnItem))
+        XCTAssertTrue(f.panels.first === f.panels.last)
+        try f.chooserView(0).onSelect?(f.privateDestination)
+        XCTAssertNil(menu.item(withTitle: recall))
+        let oldStop = try XCTUnwrap(menu.item(withTitle: stop))
+        menu.performActionForItem(at: menu.index(of: oldStop))
+        await f.routeTasks[1].value
+        XCTAssertEqual(f.completed, 1)
+        XCTAssertNotNil(menu.item(withTitle: "1 link waiting"))
+        XCTAssertNil(menu.item(withTitle: stop))
+        try f.chooserView(f.panels.count - 1).onSelect?(f.privateDestination)
+        NSApp.sendAction(try XCTUnwrap(oldStop.action), to: oldStop.target, from: oldStop)
+        XCTAssertEqual(f.completed, 1)
+        let current = try XCTUnwrap(menu.item(withTitle: stop))
+        menu.performActionForItem(at: menu.index(of: current))
+        await f.routeTasks[2].value
+        try f.chooserView(f.panels.count - 1).onCancel?()
+        XCTAssertEqual(f.completed, 3)
+        XCTAssertNil(menu.item(withTitle: recall))
+        XCTAssertNil(menu.item(withTitle: stop))
+    }
+
+    private func nextMainTurn() async {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+    }
+
+    private func findLabel(containing text: String, in view: NSView?) -> NSTextField? {
+        if let label = view as? NSTextField, label.stringValue.contains(text) { return label }
+        return view?.subviews.lazy.compactMap { self.findLabel(containing: text, in: $0) }.first
+    }
+
+    private func findButton(_ titleOrIdentifier: String, in view: NSView?) -> NSButton? {
+        if let button = view as? NSButton, button.title == titleOrIdentifier || button.accessibilityIdentifier() == titleOrIdentifier { return button }
+        return view?.subviews.lazy.compactMap { self.findButton(titleOrIdentifier, in: $0) }.first
+    }
+
+    func testLocalHTMLFilesOfferOnlyNormalOpeningThroughChooserAndKeyboard() async throws {
+        for ext in ["html", "htm", "xhtml"] {
+            let f = try ActivationQueueFixture()
+            defer { f.cleanup() }
+            let file = URL(fileURLWithPath: "/tmp/Eligo example." + ext)
+            f.router.route(IncomingLink(url: file))
+            await f.routeTasks[0].value
+            let panel = try XCTUnwrap(f.panels.first)
+            let view = try f.chooserView(0)
+            let row = try XCTUnwrap(browserChooserRows(in: view).first)
+            XCTAssertNil(browserChooserPrivateButton(in: row))
+            for (key, characters) in [(UInt16(36), "\r"), (18, "!")] {
+                panel.sendEvent(chooserKeyEvent(keyCode: key, characters: characters, modifiers: .shift, windowNumber: panel.windowNumber))
+            }
+            XCTAssertTrue(f.gecko.deliveredURLs.isEmpty)
+            XCTAssertTrue(f.workspace.deliveredURLs.isEmpty)
+            XCTAssertEqual(f.panels.count, 1)
+            panel.sendEvent(chooserKeyEvent(keyCode: 36, characters: "\r", windowNumber: panel.windowNumber))
+            XCTAssertEqual(f.workspace.deliveredURLs, [file])
+            f.clock.advance(to: 5)
+            XCTAssertEqual(f.completed, 1)
+        }
+    }
+
+    func testReturnEnablesTheBrowserAndKeepsTheOriginalLinkInTheChooser() async throws {
+        let f = try ActivationQueueFixture(initiallyEnabled: false)
+        defer { f.cleanup() }
+        f.enqueue(1)
+        await f.routeTasks[0].value
+        let panel = try XCTUnwrap(f.panels.first)
+        let enable = try XCTUnwrap(findButton("Enable Firefox", in: panel.contentView))
+        XCTAssertEqual(enable.keyEquivalent, "\r")
+        XCTAssertTrue(panel.performKeyEquivalent(with: chooserKeyEvent(keyCode: 36, characters: "\r", windowNumber: panel.windowNumber)))
+        await waitForBrowserCondition { f.panels.count == 2 }
+        XCTAssertEqual(f.completed, 0)
+        XCTAssertEqual(f.repository.enabledBrowsers.map(\.id), [f.browser.id])
+        let followUp = try XCTUnwrap(f.panels.dropFirst().first)
+        try XCTUnwrap(browserChooserView(in: followUp.contentView)).onCancel?()
+        XCTAssertEqual(f.completed, 1)
     }
 
     func testFailedPrivateDeliveryKeepsRecoveryAndDoesNotRecordRecentOrActivate() async throws {
@@ -395,6 +750,11 @@ final class ActivationQueueIntegrationTests: XCTestCase {
         XCTAssertTrue(fixture.system.observers.isEmpty)
         XCTAssertTrue(fixture.workspace.deliveredURLs.isEmpty)
         fixture.chooser.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification, object: fixture.panels[1]))
+        XCTAssertEqual(fixture.completed, 0)
+        XCTAssertEqual(fixture.panels.count, 2)
+        fixture.clock.advance(to: 20)
+        XCTAssertEqual(fixture.routeTasks.count, 1)
+        fixture.mouse.globalHandlers.last?(fixture.mouse.click(at: fixture.clock.now + 1))
         await fixture.routeTasks[1].value
         try fixture.chooserView(2).onCancel?()
         XCTAssertEqual(fixture.completed, 2)
@@ -405,7 +765,6 @@ final class ActivationQueueIntegrationTests: XCTestCase {
 private final class ActivationQueueFixture {
     let clock = ActivationTestClock()
     let system = ControlledActivationSystem()
-    let gate = ActivationHandoffGate(resume: { $0() })
     let browser: Browser
     var privateDestination: OpenDestination { OpenDestination(browser: browser, mode: .privateBrowsing) }
     let workspace = DeliveredWorkspace()
@@ -414,34 +773,42 @@ private final class ActivationQueueFixture {
     let repository: BrowserRepository
     let cleanPreferences: () -> Void
     let routingPreferences = makeIsolatedRoutingPreferencesStore()
-    lazy var activator = NSRunningApplicationActivator(system: system, gate: gate, now: { [clock] in clock.now }, schedule: clock.schedule)
-    lazy var launcher = BrowserLauncher(workspace: workspace, geckoPrivateLauncher: gecko, applicationActivator: activator)
+    lazy var activator = NSRunningApplicationActivator(system: system, now: { [clock] in clock.now }, schedule: clock.schedule)
+    lazy var launcher = BrowserLauncher(workspace: workspace, geckoPrivateLauncher: gecko,
+                                       schedule: clock.schedule, runningApplications: { _ in [] })
+    let board = RecoveryTestPasteboard()
+    var settingsOpened: (() -> Void)?
     var panels: [NSPanel] = []
     var displayTimes: [TimeInterval] = []
+    var displaysWindows = false
     lazy var chooser = ChooserWindowController(appLanguageStore: makeEnglishAppLanguageStore(), displayPanel: { [weak self] panel in
         self?.panels.append(panel)
         self?.displayTimes.append(self?.clock.now ?? -1)
-    }, mouseEvents: mouse.events, now: { [clock] in clock.now })
+        if self?.displaysWindows == true {
+            NSApp.activate()
+            panel.makeKeyAndOrderFront(nil)
+        }
+    }, mouseEvents: mouse.events, now: { [clock] in clock.now }, pasteboard: board)
     lazy var coordinator = LinkRoutingCoordinator(
         browserRepository: repository, destinationLauncher: launcher, chooser: chooser,
-        routingPreferencesStore: routingPreferences, appLanguageStore: makeEnglishAppLanguageStore(), onOpenSettings: {}
+        activator: activator, routingPreferencesStore: routingPreferences, appLanguageStore: makeEnglishAppLanguageStore(), onOpenSettings: { [weak self] in self?.settingsOpened?() }
     )
     let router = URLRouter()
     var routeTasks: [Task<Void, Never>] = []
-    var completed = 0
+    var requests: [RoutingRequest] = []
+    var completed: Int { requests.filter(\.finished).count }
 
-    init(browser: Browser = makeBrowser(name: "Firefox", bundleIdentifier: "org.mozilla.firefox")) throws {
+    init(browser: Browser = makeBrowser(name: "Firefox", bundleIdentifier: "org.mozilla.firefox"), initiallyEnabled: Bool = true) throws {
         self.browser = browser
         let (preferences, cleanup) = makeIsolatedPreferences()
         cleanPreferences = cleanup
         try preferences.saveScannedBrowsers([browser], at: Date())
+        if !initiallyEnabled { try preferences.save([ConfiguredBrowser(browser: browser, isEnabled: false)]) }
         repository = BrowserRepository(scanner: StubBrowserScanner(result: []), preferences: preferences)
-        router.setHandler { [weak self] link, completion in
+        router.setHandler { [weak self] request in
             guard let self else { return }
-            routeTasks.append(coordinator.route(link) { [weak self] in
-                self?.completed += 1
-                completion()
-            })
+            requests.append(request)
+            routeTasks.append(coordinator.route(request))
         }
     }
     func enqueue(_ count: Int) {
@@ -452,10 +819,10 @@ private final class ActivationQueueFixture {
     }
     func confirmFocus() {
         system.emit(.activated(bundleIdentifier: browser.bundleIdentifier, processIdentifier: 42))
-        system.emit(.sourceDeactivated)
     }
     func cleanup() {
         router.setHandler(nil)
+        board.pasteboard.releaseGlobally()
         cleanPreferences()
     }
 }
@@ -464,22 +831,37 @@ private final class ActivationQueueFixture {
 private final class DeliveredWorkspace: WorkspaceOpening {
     var recipient: NSRunningApplication?
     var deliveredURLs: [URL] = []
-    func openURLs(_ urls: [URL], withApplicationAt applicationURL: URL, completion: @escaping @MainActor (Bool, NSRunningApplication?) -> Void) {
+    var withhold = false
+    var replies: [WorkspaceCompletion] = []
+    func openURLs(_ urls: [URL], withApplicationAt applicationURL: URL, completion: @escaping WorkspaceCompletion) {
         deliveredURLs += urls
-        completion(true, recipient)
-        completion(true, recipient) // Even a duplicated delivery callback must be idempotent.
+        if withhold { replies.append(completion); return }
+        completion(.success(recipient))
+        completion(.success(recipient)) // Even a duplicated delivery callback must be idempotent.
     }
-    func openApplication(at applicationURL: URL, arguments: [String], createsNewApplicationInstance: Bool, completion: @escaping @MainActor (Bool, NSRunningApplication?) -> Void) {
-        completion(true, nil)
+    func openApplication(at applicationURL: URL, arguments: [String], createsNewApplicationInstance: Bool, completion: @escaping WorkspaceCompletion) {
+        completion(.success(nil))
     }
 }
 
 @MainActor
 private final class DeliveredGecko: GeckoPrivateLaunching {
     var succeeds = true
+    var observation: ColdLaunchProcessObservation?
     var deliveredURLs: [String] = []
-    func openPrivateWindow(at applicationURL: URL, bundleIdentifier: String, arguments: [String], completion: @escaping @MainActor (Bool) -> Void) {
+    func openPrivateWindow(at applicationURL: URL, bundleIdentifier: String, arguments: [String], timeout: TimeInterval, completion: @escaping @MainActor (LaunchOutcome) -> Void) {
         deliveredURLs.append(arguments.last!)
-        completion(succeeds)
+        completion(succeeds ? .accepted(LaunchTargetInfo(pid: 42, bundleIdentifier: bundleIdentifier, isColdLaunch: true, coldLaunchObservation: observation))
+                   : .failedBeforeDelivery(.destinationUnavailable))
+    }
+}
+
+@MainActor
+private final class RecoveryTestPasteboard: LinkCopyPasteboard {
+    let pasteboard = NSPasteboard.withUniqueName()
+    var rejectWrite = false
+    func clearContents() -> Int { pasteboard.clearContents() }
+    func setString(_ string: String, forType type: NSPasteboard.PasteboardType) -> Bool {
+        !rejectWrite && pasteboard.setString(string, forType: type)
     }
 }

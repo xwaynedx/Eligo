@@ -1,3 +1,4 @@
+import AppKit
 import Darwin
 import Foundation
 import XCTest
@@ -5,57 +6,86 @@ import XCTest
 
 @MainActor
 final class BrowserLauncherTests: XCTestCase {
-    func testInjectedActivatorOwnsBothActivationAndHandoffWait() async {
-        let system = ControlledActivationSystem()
-        system.application = ControlledActivationApplication()
-        let clock = ActivationTestClock()
-        let activator = NSRunningApplicationActivator(
-            system: system, gate: ActivationHandoffGate(resume: { $0() }),
-            now: { clock.now }, schedule: clock.schedule
-        )
-        let workspace = RecordingWorkspace(results: [true])
-        // Injecting the component alone must suffice; callers must not have to
-        // know which gate instance it uses internally.
-        let launcher = BrowserLauncher(workspace: workspace, applicationActivator: activator)
-        var deliveryResults: [Bool] = []
-        launcher.open(URL(string: "https://example.com")!, in: OpenDestination(
-            browser: makeBrowser(name: "Test", bundleIdentifier: "test.browser"), mode: .normal
-        )) { deliveryResults.append($0) }
-        clock.advance(to: 2)
-        XCTAssertEqual(deliveryResults, [true])
-        var continued = 0
-        launcher.whenActivationSettles { continued += 1 }
-        await withCheckedContinuation { (continuation: CheckedContinuation<Void, Never>) in
-            DispatchQueue.main.async { continuation.resume() }
+    func testAdapterResultWinsWhenItConsumesTheTokenBeforeTheTimer() {
+        let gecko = RecordingGeckoPrivateLauncher(results: [true])
+        gecko.beforeReply = { Thread.sleep(forTimeInterval: 0.1) }
+        let browser = makeBrowser(name: "Firefox", bundleIdentifier: "org.mozilla.firefox")
+        let launcher = BrowserLauncher(geckoPrivateLauncher: gecko, launchTimeout: 0.03)
+        var outcomes: [LaunchOutcome] = []
+        launcher.open(URL(string: "https://example.com/late")!, in: OpenDestination(browser: browser, mode: .privateBrowsing)) {
+            outcomes.append($0)
         }
-        XCTAssertEqual(continued, 0)
-        system.emit(.activated(bundleIdentifier: "test.browser", processIdentifier: 42))
-        system.emit(.sourceDeactivated)
-        XCTAssertEqual(continued, 1)
-        XCTAssertEqual(deliveryResults, [true])
-        XCTAssertEqual(workspace.urlRequests.count, 1)
-        XCTAssertTrue(system.observers.isEmpty)
+        XCTAssertEqual(outcomes, [.accepted(LaunchTargetInfo(bundleIdentifier: browser.id, isColdLaunch: true))])
+        XCTAssertEqual(gecko.requests.count, 1)
+    }
+
+    func testWorkspaceDeadlineConsumesOnlyItsOwnLaunchToken() throws {
+        let clock = ActivationTestClock()
+        var callbacks: [WorkspaceCompletion] = []
+        let workspace = NSWorkspaceOpener(openURLRequest: { _, _, _, completion in
+            XCTAssertTrue(clock.scheduled.contains { !clock.cancelled.contains($0.id) })
+            callbacks.append(completion)
+        })
+        let launcher = BrowserLauncher(workspace: workspace, launchTimeout: 4, schedule: clock.schedule)
+        let destination = OpenDestination(browser: makeBrowser(name: "Test", bundleIdentifier: "test.browser"), mode: .normal)
+        let url = try XCTUnwrap(URL(string: "https://example.com/"))
+        var first: [LaunchOutcome] = []
+        var second: [LaunchOutcome] = []
+        launcher.open(url, in: destination) { first.append($0) }
+        clock.advance(to: 4)
+        XCTAssertEqual(first, [.deliveryUnknown(.workspaceCallbackTimedOut)])
+        launcher.open(url, in: destination) { second.append($0) }
+        callbacks[0](.success(.current))
+        XCTAssertTrue(second.isEmpty)
+        callbacks[1](.success(.current))
+        guard case let .accepted(target) = second.first else { return XCTFail("Expected immediate acceptance") }
+        XCTAssertEqual(target.application, .current)
+        XCTAssertEqual(target.pid, NSRunningApplication.current.processIdentifier)
+        XCTAssertTrue(clock.scheduled.allSatisfy { clock.cancelled.contains($0.id) })
+        clock.advance(to: 20)
+        XCTAssertEqual(first.count, 1)
+        XCTAssertEqual(second.count, 1)
+        XCTAssertEqual(callbacks.count, 2)
+        var third: [LaunchOutcome] = []
+        launcher.open(url, in: destination) { third.append($0) }
+        clock.now += 4  // The callback executes at the deadline before the timer gets the main actor.
+        callbacks[2](.success(.current))
+        clock.advanceAfterMainThreadBlock(to: clock.now)
+        XCTAssertEqual(third, [.accepted(LaunchTargetInfo(application: .current, bundleIdentifier: destination.browser.id, isColdLaunch: true))])
+    }
+
+    func testExpiredWorkspaceCallbackReleasesItsCompletionWhileTheAdapterStillHoldsItsReply() {
+        let clock = ActivationTestClock()
+        var late: WorkspaceCompletion?
+        let workspace = NSWorkspaceOpener(openURLRequest: { _, _, _, reply in late = reply })
+        let launcher = BrowserLauncher(workspace: workspace, schedule: clock.schedule)
+        let destination = OpenDestination(browser: makeBrowser(name: "Browser", bundleIdentifier: "test.browser"), mode: .normal)
+        weak var retainedByCompletion: NSObject?
+        do {
+            let owner = NSObject()
+            retainedByCompletion = owner
+            launcher.open(URL(string: "https://example.com")!, in: destination) { [owner] _ in withExtendedLifetime(owner) {} }
+        }
+        XCTAssertNotNil(retainedByCompletion)
+        clock.advance(to: 4)
+        XCTAssertNil(retainedByCompletion)
+        XCTAssertNotNil(late)
+        late?(.success(.current))
     }
 
     func testNormalDestinationUsesURLOpeningRequest() {
         let workspace = RecordingWorkspace(results: [true])
-        let activator = RecordingApplicationActivator()
         let browser = makeBrowser(name: "Safari", bundleIdentifier: "com.apple.Safari")
         let url = URL(string: "https://example.com")!
-        var result: Bool?
-
-        BrowserLauncher(workspace: workspace, applicationActivator: activator).open(
-            url,
-            in: OpenDestination(browser: browser, mode: .normal)
+        var result: LaunchOutcome?
+        BrowserLauncher(workspace: workspace, runningApplications: { _ in [] }).open(
+            url, in: OpenDestination(browser: browser, mode: .normal)
         ) { result = $0 }
-
         XCTAssertEqual(workspace.urlRequests.count, 1)
         XCTAssertEqual(workspace.urlRequests.first?.0, [url])
         XCTAssertEqual(workspace.urlRequests.first?.1, browser.appURL)
         XCTAssertTrue(workspace.applicationRequests.isEmpty)
-        XCTAssertEqual(activator.bundleIdentifiers, [browser.bundleIdentifier])
-        XCTAssertEqual(activator.mayActivateOnLaunchValues, [true])
-        XCTAssertEqual(result, true)
+        XCTAssertEqual(result, .accepted(LaunchTargetInfo(bundleIdentifier: browser.id, isColdLaunch: true, discoveryURL: browser.appURL)))
     }
 
     func testNormalURLRequestsForegroundWithoutChangingURLOrFailureResult() throws {
@@ -69,84 +99,58 @@ final class BrowserLauncherTests: XCTestCase {
                     XCTAssertEqual(urls, [url])
                     XCTAssertEqual(urls.first?.absoluteString, url.absoluteString)
                     XCTAssertEqual(applicationURL, browser.appURL)
-                    XCTAssertTrue(configuration.activates, "Background URL delivery creates a background tab in Firefox")
+                    XCTAssertTrue(configuration.activates)
                     XCTAssertFalse(configuration.createsNewApplicationInstance)
                     XCTAssertFalse(configuration.addsToRecentItems)
                     XCTAssertFalse(configuration.promptsUserIfNeeded)
-                    completion(succeeds, succeeds ? .current : nil)
+                    completion(succeeds ? .success(.current) : .failure(NSError(domain: NSOSStatusErrorDomain, code: -10814)))
                 })
-                let activator = RecordingApplicationActivator()
-                var results: [Bool] = []
-                BrowserLauncher(workspace: workspace, applicationActivator: activator).open(
+                var results: [LaunchOutcome] = []
+                BrowserLauncher(workspace: workspace, runningApplications: { _ in [] }).open(
                     url, in: OpenDestination(browser: browser, mode: .normal)
                 ) { results.append($0) }
                 XCTAssertEqual(requests, 1)
-                XCTAssertEqual(results, [succeeds])
-                XCTAssertEqual(activator.bundleIdentifiers, succeeds ? [browser.bundleIdentifier] : [])
-                XCTAssertEqual(activator.mayActivateOnLaunchValues, succeeds ? [true] : [])
-                XCTAssertEqual(activator.preferredPIDs, succeeds ? [NSRunningApplication.current.processIdentifier] : [])
+                XCTAssertEqual(results, succeeds ? [.accepted(LaunchTargetInfo(application: .current, bundleIdentifier: browser.id, isColdLaunch: true))]
+                               : [.failedBeforeDelivery(.launchServicesRejected(domain: NSOSStatusErrorDomain, code: -10814))])
             }
         }
     }
 
-    func testNormalForegroundDeliveryPreservesEarlyAndLateActivationHandoff() {
-        for activatesBeforeCallback in [true, false] {
-            let browser = makeBrowser(name: "Firefox Nightly", bundleIdentifier: "org.mozilla.nightly")
-            let system = ControlledActivationSystem()
+    func testNormalForegroundDeliveryDoesNotWaitForAnActivationEvent() {
+        let browser = makeBrowser(name: "Firefox Nightly", bundleIdentifier: "org.mozilla.nightly")
+        for warm in [true, false] {
             let clock = ActivationTestClock()
-            let activator = NSRunningApplicationActivator(
-                system: system, gate: ActivationHandoffGate(resume: { $0() }),
-                now: { clock.now }, schedule: clock.schedule
-            )
-            var requests = 0
-            let workspace = NSWorkspaceOpener(openURLRequest: { _, _, configuration, completion in
-                requests += 1
-                XCTAssertTrue(configuration.activates)
-                if activatesBeforeCallback {
-                    system.application = ControlledActivationApplication()
-                    system.application?.isActive = true
-                    system.isSourceActive = false
-                }
-                completion(true, nil)
-            })
-            let launcher = BrowserLauncher(workspace: workspace, applicationActivator: activator)
-            var results: [Bool] = []
-            launcher.open(URL(string: "https://example.com/foreground")!, in: OpenDestination(
-                browser: browser, mode: .normal
-            )) { results.append($0) }
-            var handoffs = 0
-            launcher.whenActivationSettles { handoffs += 1 }
+            var results: [LaunchOutcome] = []
+            let workspace = RecordingWorkspace(results: [true])
+            let launcher = BrowserLauncher(workspace: workspace, schedule: clock.schedule, runningApplications: { _ in warm ? [.current] : [] })
+            launcher.open(URL(string: "https://example.com/foreground")!, in: OpenDestination(browser: browser, mode: .normal)) { results.append($0) }
+            XCTAssertEqual(results, [.accepted(LaunchTargetInfo(bundleIdentifier: browser.id,
+                                                               isColdLaunch: !warm, discoveryURL: browser.appURL))])
+            clock.advance(to: 20)
+            XCTAssertEqual(results.count, 1)
+            XCTAssertEqual(workspace.urlRequests.count, 1)
+        }
+    }
 
-            if activatesBeforeCallback {
-                XCTAssertEqual(results, [true])
-                XCTAssertEqual(handoffs, 1)
-                XCTAssertEqual(system.application?.activationCount, 0, "Already-active delivery needs no second focus request")
-            } else {
-                XCTAssertTrue(results.isEmpty)
-                clock.advance(to: 2)
-                XCTAssertEqual(results, [true], "Focus timeout must not turn delivery into a retry")
-                XCTAssertEqual(handoffs, 0, "The OS can still activate a foreground URL request after the retry deadline")
-                system.emit(.activated(bundleIdentifier: browser.bundleIdentifier, processIdentifier: 42))
-                system.emit(.sourceDeactivated)
-                XCTAssertEqual(handoffs, 0, "An undiscovered process cannot settle the handoff")
-                system.application = ControlledActivationApplication()
-                system.application?.isActive = true
-                system.emit(.activated(bundleIdentifier: browser.bundleIdentifier, processIdentifier: 42))
-                XCTAssertEqual(handoffs, 1)
+    func testPrivateArgumentsRejectNonWebURLsBeforeAnyAdapterRuns() {
+        for id in ["com.google.Chrome", "org.mozilla.firefox"] {
+            let workspace = RecordingWorkspace(results: [true])
+            let gecko = RecordingGeckoPrivateLauncher(results: [true])
+            let launcher = BrowserLauncher(workspace: workspace, geckoPrivateLauncher: gecko)
+            for string in ["--switch", "file:///tmp/a.html", "mailto:user@example.com"] {
+                let destination = OpenDestination(browser: makeBrowser(name: "Browser", bundleIdentifier: id), mode: .privateBrowsing)
+                launcher.open(URL(string: string)!, in: destination) { XCTAssertEqual($0, .failedBeforeDelivery(.invalidURLFormat)) }
             }
-            clock.advance(to: 5)
-            XCTAssertEqual(results, [true])
-            XCTAssertEqual(handoffs, 1)
-            XCTAssertEqual(requests, 1, "Late activation must never resend the URL")
-            XCTAssertTrue(system.observers.isEmpty)
-            withExtendedLifetime(launcher) {}
+            XCTAssertTrue(workspace.applicationRequests.isEmpty)
+            XCTAssertTrue(workspace.urlRequests.isEmpty)
+            XCTAssertTrue(gecko.requests.isEmpty)
         }
     }
 
     func testChromiumPrivateDestinationUsesIncognitoArgument() {
         assertPrivateLaunch(
             bundleIdentifier: "com.google.Chrome",
-            expectedArguments: ["--incognito", "https://example.com/private"],
+            expectedArguments: ["--incognito", "--", "https://example.com/private"],
             expectedCreatesNewApplicationInstance: true
         )
     }
@@ -154,7 +158,7 @@ final class BrowserLauncherTests: XCTestCase {
     func testHeliumPrivateDestinationUsesIncognitoArgument() {
         assertPrivateLaunch(
             bundleIdentifier: "net.imput.helium",
-            expectedArguments: ["--incognito", "https://example.com/private"],
+            expectedArguments: ["--incognito", "--", "https://example.com/private"],
             expectedCreatesNewApplicationInstance: true
         )
     }
@@ -162,31 +166,93 @@ final class BrowserLauncherTests: XCTestCase {
     func testDiaPrivateDestinationIsUnavailable() {
         let workspace = RecordingWorkspace(results: [true])
         let dia = makeBrowser(name: "Dia", bundleIdentifier: "company.thebrowser.dia")
-        var result: Bool?
+        var result: LaunchOutcome?
 
-        BrowserLauncher(workspace: workspace, applicationActivator: RecordingApplicationActivator()).open(
+        BrowserLauncher(workspace: workspace).open(
             URL(string: "https://example.com/private")!,
             in: OpenDestination(browser: dia, mode: .privateBrowsing)
         ) { result = $0 }
 
         XCTAssertTrue(workspace.urlRequests.isEmpty)
         XCTAssertTrue(workspace.applicationRequests.isEmpty)
-        XCTAssertEqual(result, false)
+        XCTAssertEqual(result, .failedBeforeDelivery(.destinationUnavailable))
     }
 
     func testChromiumPrivateLaunchForcesNewApplicationInstance() {
         let workspace = RecordingWorkspace(results: [true])
         let chrome = makeBrowser(name: "Google Chrome", bundleIdentifier: "com.google.Chrome")
-        var result: Bool?
+        var result: LaunchOutcome?
 
-        BrowserLauncher(workspace: workspace, applicationActivator: RecordingApplicationActivator()).open(
+        BrowserLauncher(workspace: workspace).open(
             URL(string: "https://example.com/private")!,
             in: OpenDestination(browser: chrome, mode: .privateBrowsing)
         ) { result = $0 }
 
         XCTAssertEqual(workspace.applicationRequests.count, 1)
         XCTAssertEqual(workspace.applicationRequests.first?.2, true)
-        XCTAssertEqual(result, true)
+        guard case .accepted = result else { return XCTFail("Expected request acceptance") }
+    }
+
+    func testWarmChromiumNilReplyDoesNotBindThePrelaunchInstance() throws {
+        let workspace = RecordingWorkspace(results: [true])
+        let chrome = makeBrowser(name: "Google Chrome", bundleIdentifier: "com.google.Chrome")
+        var outcome: LaunchOutcome?
+        BrowserLauncher(workspace: workspace, runningApplications: { _ in [.current] }).open(
+            URL(string: "https://example.com/private")!, in: OpenDestination(browser: chrome, mode: .privateBrowsing)
+        ) { outcome = $0 }
+        guard case let .accepted(target) = outcome else { return XCTFail("Expected acceptance without identity") }
+        XCTAssertNil(target.application)
+        XCTAssertNil(target.pid)
+        XCTAssertFalse(target.isColdLaunch)
+        XCTAssertEqual(target.forwardingRecipients.map(\.processIdentifier), [NSRunningApplication.current.processIdentifier])
+        XCTAssertEqual(target.excludedDiscoveryPIDs, [NSRunningApplication.current.processIdentifier])
+        XCTAssertEqual(target.discoveryURL, chrome.appURL.resolvingSymlinksInPath())
+        XCTAssertEqual(workspace.applicationRequests.count, 1)
+        XCTAssertTrue(try XCTUnwrap(workspace.applicationRequests.first?.2))
+
+        let clock = ActivationTestClock()
+        let system = ControlledActivationSystem()
+        let activator = NSRunningApplicationActivator(system: system, now: { clock.now }, schedule: clock.schedule)
+        var settlements: [ActivationSettlement] = []
+        activator.activate(target, token: ActivationToken()) { settlements.append($0) }
+        system.emit(.activated(bundleIdentifier: chrome.id, processIdentifier: NSRunningApplication.current.processIdentifier))
+        XCTAssertTrue(settlements.isEmpty)
+        XCTAssertTrue(system.yieldedProcessIdentifiers.isEmpty)
+        let recipient = ControlledActivationApplication(processIdentifier: 42)
+        system.application = recipient
+        system.emit(.changed)
+        XCTAssertEqual(system.yieldedProcessIdentifiers, [42])
+        system.emit(.activated(bundleIdentifier: chrome.id, processIdentifier: 42))
+        XCTAssertEqual(settlements, [.activated])
+    }
+
+    func testWorkspaceErrorsKeepPredeliveryRejectionsDistinctFromUnknownDelivery() {
+        let errors = [
+            NSError(domain: NSOSStatusErrorDomain, code: Int(kLSApplicationNotFoundErr)),
+            NSError(domain: NSCocoaErrorDomain, code: NSFileReadNoPermissionError),
+            NSError(domain: NSPOSIXErrorDomain, code: Int(EACCES)),
+            NSError(domain: NSOSStatusErrorDomain, code: -1712),
+            NSError(domain: "test.unfamiliar.system", code: 91)
+        ]
+        let browser = makeBrowser(name: "Test", bundleIdentifier: "test.browser")
+        for (index, error) in errors.enumerated() {
+            let clock = ActivationTestClock()
+            var requests = 0
+            let workspace = NSWorkspaceOpener(openURLRequest: { _, _, _, reply in
+                requests += 1
+                clock.now = 5
+                reply(.failure(error))
+            })
+            var outcomes: [LaunchOutcome] = []
+            BrowserLauncher(workspace: workspace, schedule: clock.schedule).open(
+                URL(string: "https://example.com")!, in: OpenDestination(browser: browser, mode: .normal)
+            ) { outcomes.append($0) }
+            clock.advanceAfterMainThreadBlock(to: 5)
+            XCTAssertEqual(outcomes, index < 3
+                ? [.failedBeforeDelivery(.launchServicesRejected(domain: error.domain, code: error.code))]
+                : [.deliveryUnknown(.workspaceError(domain: error.domain, code: error.code))])
+            XCTAssertEqual(requests, 1)
+        }
     }
 
     func testFirefoxPrivateDestinationUsesPrivateWindowArgument() {
@@ -194,9 +260,9 @@ final class BrowserLauncherTests: XCTestCase {
         let gecko = RecordingGeckoPrivateLauncher(results: [true])
         let browser = makeBrowser(name: "Firefox", bundleIdentifier: "org.mozilla.firefox")
         let url = URL(string: "https://example.com/private")!
-        var result: Bool?
+        var result: LaunchOutcome?
 
-        BrowserLauncher(workspace: workspace, geckoPrivateLauncher: gecko, applicationActivator: RecordingApplicationActivator()).open(
+        BrowserLauncher(workspace: workspace, geckoPrivateLauncher: gecko).open(
             url,
             in: OpenDestination(browser: browser, mode: .privateBrowsing)
         ) { result = $0 }
@@ -207,29 +273,27 @@ final class BrowserLauncherTests: XCTestCase {
         XCTAssertEqual(gecko.requests.first?.0, browser.appURL)
         XCTAssertEqual(gecko.requests.first?.1, browser.bundleIdentifier)
         XCTAssertEqual(gecko.requests.first?.2, ["-private-window", url.absoluteString])
-        XCTAssertEqual(result, true)
+        guard case .accepted = result else { return XCTFail("Expected request acceptance") }
     }
 
     func testZenPrivateDestinationUsesZenPrivateWindowArgument() {
         let workspace = RecordingWorkspace(results: [true])
         let gecko = RecordingGeckoPrivateLauncher(results: [true, true])
-        let activator = RecordingApplicationActivator()
         let url = URL(string: "https://example.com/private")!
 
         for bundleIdentifier in ["app.zen-browser.zen", "org.mozilla.zen"] {
             let browser = makeBrowser(name: "Zen Browser", bundleIdentifier: bundleIdentifier)
-            var result: Bool?
+            var result: LaunchOutcome?
 
             BrowserLauncher(
                 workspace: workspace,
-                geckoPrivateLauncher: gecko,
-                applicationActivator: activator
+                geckoPrivateLauncher: gecko
             ).open(
                 url,
                 in: OpenDestination(browser: browser, mode: .privateBrowsing)
             ) { result = $0 }
 
-            XCTAssertEqual(result, true)
+            guard case .accepted = result else { return XCTFail("Expected request acceptance") }
         }
 
         XCTAssertTrue(workspace.urlRequests.isEmpty)
@@ -238,23 +302,18 @@ final class BrowserLauncherTests: XCTestCase {
             gecko.requests.map { $0.2 },
             [["--private-window", url.absoluteString], ["--private-window", url.absoluteString]]
         )
-        XCTAssertEqual(
-            activator.bundleIdentifiers,
-            ["app.zen-browser.zen", "org.mozilla.zen"]
-        )
+
     }
 
     func testZenPrivateFailureDoesNotOpenNormally() {
         let workspace = RecordingWorkspace(results: [true])
         let gecko = RecordingGeckoPrivateLauncher(results: [false])
-        let activator = RecordingApplicationActivator()
         let browser = makeBrowser(name: "Zen Browser", bundleIdentifier: "org.mozilla.zen")
-        var result: Bool?
+        var result: LaunchOutcome?
 
         BrowserLauncher(
             workspace: workspace,
-            geckoPrivateLauncher: gecko,
-            applicationActivator: activator
+            geckoPrivateLauncher: gecko
         ).open(
             URL(string: "https://example.com/private")!,
             in: OpenDestination(browser: browser, mode: .privateBrowsing)
@@ -263,17 +322,17 @@ final class BrowserLauncherTests: XCTestCase {
         XCTAssertTrue(workspace.urlRequests.isEmpty)
         XCTAssertTrue(workspace.applicationRequests.isEmpty)
         XCTAssertEqual(gecko.requests.count, 1)
-        XCTAssertTrue(activator.bundleIdentifiers.isEmpty)
-        XCTAssertEqual(result, false)
+
+        XCTAssertEqual(result, .failedBeforeDelivery(.destinationUnavailable))
     }
 
     func testFirefoxPrivateProcessWaitsForRunningFirefoxForwarder() {
         let processExecutor = RecordingProcessExecutor(results: [true])
-        let processIdentifiers = ProcessIdentifierSource(current: [101])
+        var running: [NSRunningApplication] = [.current]
         let launcher = GeckoPrivateProcessLauncher(
             processExecutor: processExecutor,
-            runningApplicationProcessIdentifiers: { bundleIdentifier in
-                bundleIdentifier == "org.mozilla.nightly" ? processIdentifiers.current : []
+            runningApplications: { bundleIdentifier in
+                bundleIdentifier == "org.mozilla.nightly" ? running : []
             },
             executableResolver: { applicationURL in
                 applicationURL.appending(path: "Contents/MacOS/firefox", directoryHint: .notDirectory)
@@ -281,12 +340,12 @@ final class BrowserLauncherTests: XCTestCase {
         )
         let applicationURL = URL(fileURLWithPath: "/Applications/Firefox Nightly.app", isDirectory: true)
         let arguments = ["-private-window", "https://example.com/private"]
-        var result: Bool?
+        var result: LaunchOutcome?
 
         launcher.openPrivateWindow(
             at: applicationURL,
             bundleIdentifier: "org.mozilla.nightly",
-            arguments: arguments
+            arguments: arguments, timeout: 4
         ) { result = $0 }
 
         XCTAssertEqual(
@@ -295,59 +354,70 @@ final class BrowserLauncherTests: XCTestCase {
         )
         XCTAssertEqual(processExecutor.requests.first?.1, arguments)
         XCTAssertEqual(processExecutor.requests.first?.2, true)
-        XCTAssertEqual(processExecutor.requests.first?.3, 10)
+        XCTAssertEqual(processExecutor.requests.first?.3, 4)
         XCTAssertEqual(processExecutor.shouldTerminateOnTimeout.count, 1)
         XCTAssertTrue(processExecutor.shouldTerminateOnTimeout[0](303))
-        processIdentifiers.current = [202]
-        XCTAssertFalse(processExecutor.shouldTerminateOnTimeout[0](202))
-        processIdentifiers.current = [101, 202]
-        XCTAssertFalse(processExecutor.shouldTerminateOnTimeout[0](202))
-        XCTAssertEqual(result, true)
+        XCTAssertFalse(processExecutor.shouldTerminateOnTimeout[0](NSRunningApplication.current.processIdentifier))
+        running = []
+        XCTAssertFalse(processExecutor.shouldTerminateOnTimeout[0](303))
+        guard case let .accepted(target) = result else { return XCTFail("Expected acceptance") }
+        XCTAssertFalse(target.isColdLaunch)
+        XCTAssertEqual(target.application, .current)
+        XCTAssertEqual(target.pid, NSRunningApplication.current.processIdentifier)
+        XCTAssertNil(target.coldLaunchObservation)
     }
 
     func testFirefoxPrivateProcessDoesNotWaitWhenFirefoxIsStopped() {
         let processExecutor = RecordingProcessExecutor(results: [true])
         let launcher = GeckoPrivateProcessLauncher(
             processExecutor: processExecutor,
-            runningApplicationProcessIdentifiers: { _ in [] },
+            runningApplications: { _ in [] },
             executableResolver: { applicationURL in
                 applicationURL.appending(path: "Contents/MacOS/firefox", directoryHint: .notDirectory)
             }
         )
-        var result: Bool?
+        var result: LaunchOutcome?
 
         launcher.openPrivateWindow(
             at: URL(fileURLWithPath: "/Applications/Firefox.app", isDirectory: true),
             bundleIdentifier: "org.mozilla.firefox",
-            arguments: ["-private-window", "https://example.com/private"]
+            arguments: ["-private-window", "https://example.com/private"], timeout: 4
         ) { result = $0 }
 
         XCTAssertEqual(processExecutor.requests.first?.2, false)
         XCTAssertNil(processExecutor.requests.first?.3)
-        XCTAssertEqual(result, true)
+        guard case let .accepted(target) = result else { return XCTFail("Expected acceptance") }
+        XCTAssertTrue(target.isColdLaunch)
+        XCTAssertNil(target.application)
+        XCTAssertEqual(target.pid, 123)
+        XCTAssertNotNil(target.coldLaunchObservation)
     }
 
     func testZenPrivateProcessWaitsForRunningForwarderForBothBundleIdentifiers() {
         let processExecutor = RecordingProcessExecutor(results: [true, true])
         let launcher = GeckoPrivateProcessLauncher(
             processExecutor: processExecutor,
-            runningApplicationProcessIdentifiers: { _ in [101] },
+            runningApplications: { _ in [.current] },
             executableResolver: { applicationURL in
                 applicationURL.appending(path: "Contents/MacOS/zen", directoryHint: .notDirectory)
             }
         )
         let applicationURL = URL(fileURLWithPath: "/Applications/Zen Browser.app", isDirectory: true)
         let arguments = ["--private-window", "https://example.com/private"]
-        var result: Bool?
+        var result: LaunchOutcome?
 
         for bundleIdentifier in ["app.zen-browser.zen", "org.mozilla.zen"] {
             launcher.openPrivateWindow(
                 at: applicationURL,
                 bundleIdentifier: bundleIdentifier,
-                arguments: arguments
+                arguments: arguments, timeout: 4
             ) { result = $0 }
 
-            XCTAssertEqual(result, true)
+            guard case let .accepted(target) = result else { return XCTFail("Expected acceptance") }
+            XCTAssertFalse(target.isColdLaunch)
+            XCTAssertEqual(target.application, .current)
+            XCTAssertEqual(target.pid, NSRunningApplication.current.processIdentifier)
+            XCTAssertNil(target.coldLaunchObservation)
         }
 
         XCTAssertEqual(processExecutor.requests.count, 2)
@@ -360,28 +430,32 @@ final class BrowserLauncherTests: XCTestCase {
         )
         XCTAssertEqual(processExecutor.requests.map { $0.1 }, [arguments, arguments])
         XCTAssertEqual(processExecutor.requests.map { $0.2 }, [true, true])
-        XCTAssertEqual(processExecutor.requests.map { $0.3 }, [10, 10])
+        XCTAssertEqual(processExecutor.requests.map { $0.3 }, [4, 4])
     }
 
     func testGeckoPrivateProcessUsesDefaultBundleExecutableResolver() {
         let processExecutor = RecordingProcessExecutor(results: [true])
         let launcher = GeckoPrivateProcessLauncher(
             processExecutor: processExecutor,
-            runningApplicationProcessIdentifiers: { _ in [] }
+            runningApplications: { _ in [] }
         )
         let applicationURL = Bundle(for: BrowserLauncherTests.self).bundleURL
         let expectedExecutableURL = Bundle(url: applicationURL)?.executableURL
-        var result: Bool?
+        var result: LaunchOutcome?
 
         launcher.openPrivateWindow(
             at: applicationURL,
             bundleIdentifier: "org.mozilla.firefox",
-            arguments: ["-private-window", "https://example.com/private"]
+            arguments: ["-private-window", "https://example.com/private"], timeout: 4
         ) { result = $0 }
 
         XCTAssertNotNil(expectedExecutableURL)
         XCTAssertEqual(processExecutor.requests.first?.0, expectedExecutableURL)
-        XCTAssertEqual(result, true)
+        guard case let .accepted(target) = result else { return XCTFail("Expected acceptance") }
+        XCTAssertTrue(target.isColdLaunch)
+        XCTAssertNil(target.application)
+        XCTAssertEqual(target.pid, 123)
+        XCTAssertNotNil(target.coldLaunchObservation)
     }
 
     func testGeckoPrivateProcessFailsWhenBundleExecutableCannotBeResolved() {
@@ -390,21 +464,34 @@ final class BrowserLauncherTests: XCTestCase {
             processExecutor: processExecutor,
             executableResolver: { _ in nil }
         )
-        var result: Bool?
+        var result: LaunchOutcome?
 
         launcher.openPrivateWindow(
             at: URL(fileURLWithPath: "/Applications/Missing.app", isDirectory: true),
             bundleIdentifier: "org.mozilla.firefox",
-            arguments: ["-private-window", "https://example.com/private"]
+            arguments: ["-private-window", "https://example.com/private"], timeout: 4
         ) { result = $0 }
 
         XCTAssertTrue(processExecutor.requests.isEmpty)
-        XCTAssertEqual(result, false)
+        XCTAssertEqual(result, .failedBeforeDelivery(.preDeliveryCheckFailed(detail: "Browser executable could not be resolved.")))
+    }
+
+    func testForwarderKeepsExitCodeSignalAndTimeoutDistinct() async throws {
+        for (command, expected) in [("exit 23", UnknownDeliveryReason.processExitedUnconfirmed(exitCode: 23)),
+                                    ("kill -TERM $$", .processTerminatedBySignal(signal: SIGTERM)),
+                                    ("exec /bin/sleep 1", .forwardProcessTimedOut)] {
+            let launcher = GeckoPrivateProcessLauncher(runningApplications: { _ in [.current] }, executableResolver: { _ in URL(fileURLWithPath: "/bin/sh") })
+            let outcome = await withCheckedContinuation { continuation in
+                launcher.openPrivateWindow(at: URL(fileURLWithPath: "/tmp"), bundleIdentifier: "test.browser",
+                                           arguments: ["-c", command], timeout: 0.3) { continuation.resume(returning: $0) }
+            }
+            XCTAssertEqual(outcome, .deliveryUnknown(expected))
+        }
     }
 
     func testProcessExecutorReportsForwarderFailure() {
         let expectation = expectation(description: "process exits")
-        var result: Bool?
+        var result: ProcessExecutionResult?
         let executor = ProcessExecutor()
 
         executor.run(
@@ -419,7 +506,7 @@ final class BrowserLauncherTests: XCTestCase {
         }
 
         wait(for: [expectation], timeout: 2)
-        XCTAssertEqual(result, false)
+        XCTAssertEqual(result, .terminated(.init(reason: .exit, status: 1)))
     }
 
     func testProcessExecutorLaunchFailureCompletesOnceAndAllowsNextRequest() {
@@ -429,8 +516,8 @@ final class BrowserLauncherTests: XCTestCase {
         recovered.assertForOverFulfill = true
         let timeoutSettled = expectation(description: "failed launch's original timeout has passed")
         let executor = ProcessExecutor()
-        var failureResults: [Bool] = []
-        var recoveryResults: [Bool] = []
+        var failureResults: [ProcessExecutionResult] = []
+        var recoveryResults: [ProcessExecutionResult] = []
 
         executor.run(
             executableURL: FileManager.default.temporaryDirectory
@@ -462,8 +549,8 @@ final class BrowserLauncherTests: XCTestCase {
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.75) { timeoutSettled.fulfill() }
         wait(for: [failed, recovered, timeoutSettled], timeout: 3)
-        XCTAssertEqual(failureResults, [false])
-        XCTAssertEqual(recoveryResults, [true])
+        XCTAssertEqual(failureResults, [.spawnFailed(errorCode: NSFileNoSuchFileError)])
+        XCTAssertEqual(recoveryResults, [.terminated(.init(reason: .exit, status: 0))])
     }
 
     func testProcessExecutorNoWaitShortProcessCompletesOnce() {
@@ -471,7 +558,7 @@ final class BrowserLauncherTests: XCTestCase {
         completed.assertForOverFulfill = true
         let exitSettled = expectation(description: "short process's late events settle")
         let executor = ProcessExecutor()
-        var results: [Bool] = []
+        var results: [ProcessExecutionResult] = []
 
         executor.run(
             executableURL: URL(fileURLWithPath: "/usr/bin/true"),
@@ -489,7 +576,10 @@ final class BrowserLauncherTests: XCTestCase {
 
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { exitSettled.fulfill() }
         wait(for: [completed, exitSettled], timeout: 3)
-        XCTAssertEqual(results, [true])
+        guard case let .started(pid, observation) = results.first else { return XCTFail("Expected child PID and observation") }
+        XCTAssertGreaterThan(pid, 0)
+        XCTAssertEqual(results.count, 1)
+        XCTAssertEqual(observation.terminationRecord, .init(reason: .exit, status: 0))
     }
 
     func testProcessExecutorNoWaitCompletesBeforeControlledProcessExits() throws {
@@ -504,7 +594,7 @@ final class BrowserLauncherTests: XCTestCase {
         completed.assertForOverFulfill = true
         let exitSettled = expectation(description: "released child's late events settle")
         let executor = ProcessExecutor()
-        var results: [Bool] = []
+        var results: [ProcessExecutionResult] = []
 
         executor.run(
             executableURL: URL(fileURLWithPath: "/bin/sh"),
@@ -531,20 +621,22 @@ final class BrowserLauncherTests: XCTestCase {
         wait(for: [completed], timeout: 2)
         XCTAssertTrue(fixture.waitUntilRunning(timeout: 2))
         XCTAssertFalse(fixture.wasReleased)
-        XCTAssertEqual(results, [true])
+        guard case let .started(_, observation) = results.first else { return XCTFail("Expected cold spawn") }
+        XCTAssertNil(observation.terminationRecord)
         XCTAssertTrue(fixture.release())
         XCTAssertTrue(fixture.waitUntilExited(timeout: 2), "Released child must exit within the cleanup bound")
         XCTAssertEqual(try String(contentsOf: fixture.directory.appendingPathComponent("exiting"), encoding: .utf8), "released\n")
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { exitSettled.fulfill() }
         wait(for: [exitSettled], timeout: 2)
-        XCTAssertEqual(results, [true], "A later nonzero exit must not complete no-wait a second time")
+        XCTAssertEqual(results.count, 1, "A later nonzero exit must not complete no-wait a second time")
+        XCTAssertEqual(observation.terminationRecord, .init(reason: .exit, status: 7))
     }
 
     func testProcessExecutorTerminatesTimedOutForwarder() {
         let timeoutCompleted = expectation(description: "process times out")
         timeoutCompleted.assertForOverFulfill = true
         let raceSettled = expectation(description: "termination callback settles")
-        var result: Bool?
+        var result: ProcessExecutionResult?
         var completionCount = 0
         let executor = ProcessExecutor()
 
@@ -564,7 +656,7 @@ final class BrowserLauncherTests: XCTestCase {
             raceSettled.fulfill()
         }
         wait(for: [timeoutCompleted, raceSettled], timeout: 2)
-        XCTAssertEqual(result, false)
+        XCTAssertEqual(result, .timedOut)
         XCTAssertEqual(completionCount, 1)
     }
 
@@ -583,7 +675,7 @@ final class BrowserLauncherTests: XCTestCase {
             shouldTerminateOnTimeout: { _ in false }
         ) { result in
             completionCount += 1
-            XCTAssertFalse(result)
+            XCTAssertEqual(result, .timedOut)
             timeoutCompleted.fulfill()
         }
 
@@ -596,45 +688,43 @@ final class BrowserLauncherTests: XCTestCase {
 
     func testUnsupportedPrivateDestinationDoesNotLaunchNormally() {
         let workspace = RecordingWorkspace(results: [true])
-        let activator = RecordingApplicationActivator()
         let safari = makeBrowser(name: "Safari", bundleIdentifier: "com.apple.Safari")
-        var result: Bool?
+        var result: LaunchOutcome?
 
-        BrowserLauncher(workspace: workspace, applicationActivator: activator).open(
+        BrowserLauncher(workspace: workspace).open(
             URL(string: "https://example.com/private")!,
             in: OpenDestination(browser: safari, mode: .privateBrowsing)
         ) { result = $0 }
 
         XCTAssertTrue(workspace.urlRequests.isEmpty)
         XCTAssertTrue(workspace.applicationRequests.isEmpty)
-        XCTAssertTrue(activator.bundleIdentifiers.isEmpty)
-        XCTAssertEqual(result, false)
+
+        XCTAssertEqual(result, .failedBeforeDelivery(.destinationUnavailable))
     }
 
     func testPrivateFailureIssuesOnePrivateRequestAndNoNormalRequest() {
         let workspace = RecordingWorkspace(results: [false])
-        let activator = RecordingApplicationActivator()
         let chrome = makeBrowser(name: "Google Chrome", bundleIdentifier: "com.google.Chrome")
-        var result: Bool?
+        var result: LaunchOutcome?
 
-        BrowserLauncher(workspace: workspace, applicationActivator: activator).open(
+        BrowserLauncher(workspace: workspace).open(
             URL(string: "https://example.com/private")!,
             in: OpenDestination(browser: chrome, mode: .privateBrowsing)
         ) { result = $0 }
 
         XCTAssertTrue(workspace.urlRequests.isEmpty)
         XCTAssertEqual(workspace.applicationRequests.count, 1)
-        XCTAssertTrue(activator.bundleIdentifiers.isEmpty)
-        XCTAssertEqual(result, false)
+
+        XCTAssertEqual(result, .failedBeforeDelivery(.launchServicesRejected(domain: NSOSStatusErrorDomain, code: -10814)))
     }
 
     func testFirefoxPrivateFailureDoesNotOpenNormally() {
         let workspace = RecordingWorkspace(results: [true])
         let gecko = RecordingGeckoPrivateLauncher(results: [false])
         let browser = makeBrowser(name: "Firefox Nightly", bundleIdentifier: "org.mozilla.nightly")
-        var result: Bool?
+        var result: LaunchOutcome?
 
-        BrowserLauncher(workspace: workspace, geckoPrivateLauncher: gecko, applicationActivator: RecordingApplicationActivator()).open(
+        BrowserLauncher(workspace: workspace, geckoPrivateLauncher: gecko).open(
             URL(string: "https://example.com/private")!,
             in: OpenDestination(browser: browser, mode: .privateBrowsing)
         ) { result = $0 }
@@ -642,7 +732,7 @@ final class BrowserLauncherTests: XCTestCase {
         XCTAssertTrue(workspace.urlRequests.isEmpty)
         XCTAssertTrue(workspace.applicationRequests.isEmpty)
         XCTAssertEqual(gecko.requests.count, 1)
-        XCTAssertEqual(result, false)
+        XCTAssertEqual(result, .failedBeforeDelivery(.destinationUnavailable))
     }
 
     private func assertPrivateLaunch(
@@ -651,11 +741,10 @@ final class BrowserLauncherTests: XCTestCase {
         expectedCreatesNewApplicationInstance: Bool
     ) {
         let workspace = RecordingWorkspace(results: [true])
-        let activator = RecordingApplicationActivator()
         let browser = makeBrowser(name: "Browser", bundleIdentifier: bundleIdentifier)
-        var result: Bool?
+        var result: LaunchOutcome?
 
-        BrowserLauncher(workspace: workspace, applicationActivator: activator).open(
+        BrowserLauncher(workspace: workspace).open(
             URL(string: "https://example.com/private")!,
             in: OpenDestination(browser: browser, mode: .privateBrowsing)
         ) { result = $0 }
@@ -665,9 +754,9 @@ final class BrowserLauncherTests: XCTestCase {
         XCTAssertEqual(workspace.applicationRequests.first?.0, browser.appURL)
         XCTAssertEqual(workspace.applicationRequests.first?.1, expectedArguments)
         XCTAssertEqual(workspace.applicationRequests.first?.2, expectedCreatesNewApplicationInstance)
-        XCTAssertEqual(activator.bundleIdentifiers, [browser.bundleIdentifier])
-        XCTAssertEqual(activator.mayActivateOnLaunchValues, [false])
-        XCTAssertEqual(result, true)
+
+
+        guard case .accepted = result else { return XCTFail("Expected request acceptance") }
     }
 }
 
@@ -681,19 +770,19 @@ private final class RecordingWorkspace: WorkspaceOpening {
         self.results = results
     }
 
-    func openURLs(_ urls: [URL], withApplicationAt applicationURL: URL, completion: @escaping @MainActor (Bool, NSRunningApplication?) -> Void) {
+    func openURLs(_ urls: [URL], withApplicationAt applicationURL: URL, completion: @escaping WorkspaceCompletion) {
         urlRequests.append((urls, applicationURL))
-        completion(nextResult(), nil)
+        completion(nextResult() ? .success(nil) : .failure(NSError(domain: NSOSStatusErrorDomain, code: -10814)))
     }
 
     func openApplication(
         at applicationURL: URL,
         arguments: [String],
         createsNewApplicationInstance: Bool,
-        completion: @escaping @MainActor (Bool, NSRunningApplication?) -> Void
+        completion: @escaping WorkspaceCompletion
     ) {
         applicationRequests.append((applicationURL, arguments, createsNewApplicationInstance))
-        completion(nextResult(), nil)
+        completion(nextResult() ? .success(nil) : .failure(NSError(domain: NSOSStatusErrorDomain, code: -10814)))
     }
 
     private func nextResult() -> Bool {
@@ -702,28 +791,9 @@ private final class RecordingWorkspace: WorkspaceOpening {
 }
 
 @MainActor
-private final class RecordingApplicationActivator: ApplicationActivating {
-    private(set) var bundleIdentifiers: [String] = []
-    private(set) var preferredPIDs: [pid_t] = []
-    private(set) var mayActivateOnLaunchValues: [Bool] = []
-
-    func whenActivationSettles(_ completion: @escaping @MainActor @Sendable () -> Void) { completion() }
-
-    func activate(
-        bundleIdentifier: String, preferredApplication: NSRunningApplication?, mayActivateOnLaunch: Bool,
-        completion: @escaping (ApplicationActivationResult) -> Void
-    ) -> ActivationCancellation {
-        if let preferredApplication { preferredPIDs.append(preferredApplication.processIdentifier) }
-        bundleIdentifiers.append(bundleIdentifier)
-        mayActivateOnLaunchValues.append(mayActivateOnLaunch)
-        completion(.activated)
-        return ActivationCancellation()
-    }
-}
-
-@MainActor
 private final class RecordingGeckoPrivateLauncher: GeckoPrivateLaunching {
     private var results: [Bool]
+    var beforeReply: (() -> Void)?
     private(set) var requests: [(URL, String, [String])] = []
 
     init(results: [Bool]) {
@@ -734,10 +804,12 @@ private final class RecordingGeckoPrivateLauncher: GeckoPrivateLaunching {
         at applicationURL: URL,
         bundleIdentifier: String,
         arguments: [String],
-        completion: @escaping @MainActor (Bool) -> Void
+        timeout: TimeInterval, completion: @escaping @MainActor (LaunchOutcome) -> Void
     ) {
         requests.append((applicationURL, bundleIdentifier, arguments))
-        completion(results.isEmpty ? false : results.removeFirst())
+        beforeReply?()
+        completion(results.removeFirst() ? .accepted(LaunchTargetInfo(bundleIdentifier: bundleIdentifier, isColdLaunch: true))
+                   : .failedBeforeDelivery(.destinationUnavailable))
     }
 }
 
@@ -757,20 +829,13 @@ private final class RecordingProcessExecutor: ProcessExecuting {
         waitForTermination: Bool,
         terminationTimeout: TimeInterval?,
         shouldTerminateOnTimeout: @escaping @MainActor (pid_t) -> Bool,
-        completion: @escaping @MainActor (Bool) -> Void
+        completion: @escaping @MainActor (ProcessExecutionResult) -> Void
     ) {
         requests.append((executableURL, arguments, waitForTermination, terminationTimeout))
         self.shouldTerminateOnTimeout.append(shouldTerminateOnTimeout)
-        completion(results.isEmpty ? false : results.removeFirst())
-    }
-}
-
-@MainActor
-private final class ProcessIdentifierSource {
-    var current: Set<pid_t>
-
-    init(current: Set<pid_t>) {
-        self.current = current
+        let success = results.removeFirst()
+        if waitForTermination { completion(.terminated(.init(reason: .exit, status: success ? 0 : 9))) }
+        else { completion(.started(pid: 123, observation: ColdLaunchProcessObservation())) }
     }
 }
 

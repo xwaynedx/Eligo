@@ -2,44 +2,39 @@ import Foundation
 
 @MainActor
 protocol BrowserChoosing: AnyObject {
+    var isInFront: Bool { get }
+    func bringToFront()
+
     func present(
         link: IncomingLink,
         destinations: [OpenDestination],
         recentBrowserID: Browser.ID?,
         routingHint: ChooserRoutingHint?,
+        onRescan: (() -> Void)?,
         onCreateRule: ((String, OpenDestination) -> Void)?,
         completion: @escaping (OpenDestination?) -> Void
     )
 
     func presentRecovery(
-        message: String,
-        source: LinkSource?,
-        primaryAction: ChooserRecoveryAction,
-        secondaryAction: ChooserRecoveryAction?,
+        link: IncomingLink, message: String, actions: [ChooserRecoveryAction], copyAndOpenSettings: ChooserRecoveryAction,
         onCancel: @escaping @MainActor @Sendable () -> Void
     )
 }
 
 @MainActor
 protocol DestinationLaunching: AnyObject {
-    func open(
-        _ url: URL,
-        in destination: OpenDestination,
-        completion: @escaping @MainActor @Sendable (Bool) -> Void
-    )
-
-    /// Delivery can finish before an OS focus request. Keep the current route
-    /// owned until that request can no longer affect the next link.
-    func whenActivationSettles(_ completion: @escaping @MainActor @Sendable () -> Void)
+    func open(_ url: URL, in destination: OpenDestination, token: LaunchToken,
+              completion: @escaping @MainActor @Sendable (LaunchOutcome) -> Void)
 }
 
 extension ChooserWindowController: BrowserChoosing {}
-extension BrowserLauncher: DestinationLaunching {}
 
 @MainActor
 final class LinkRoutingCoordinator {
     private let browserRepository: BrowserRepository
     private let destinationLauncher: any DestinationLaunching
+    private let activator: any ApplicationActivating
+    private let editorContext: () -> UserInteractionContext
     private let chooser: any BrowserChoosing
     private let routingPolicy: RoutingPolicy
     private let routingPreferencesStore: RoutingPreferencesStore
@@ -48,28 +43,28 @@ final class LinkRoutingCoordinator {
     private let onOpenSettings: @MainActor @Sendable () -> Void
     private let onCreateRule: ((String, OpenDestination, @escaping (OpenDestinationID?) -> Void) -> Void)?
     private let now: @MainActor () -> TimeInterval
-    private let schedule: @MainActor (TimeInterval, @escaping @MainActor () -> Void) -> () -> Void
+    private let schedule: RoutingSchedule
 
     init(
         browserRepository: BrowserRepository,
         destinationLauncher: any DestinationLaunching,
         chooser: any BrowserChoosing,
+        activator: any ApplicationActivating = NSRunningApplicationActivator(),
         routingPolicy: RoutingPolicy = RoutingPolicy(),
         routingPreferencesStore: RoutingPreferencesStore,
         appLanguageStore: AppLanguageStore,
         destinationCatalog: @escaping @Sendable ([Browser]) -> DestinationCatalog = { DestinationCatalog(enabledBrowsers: $0) },
         now: @escaping @MainActor () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
-        schedule: @escaping @MainActor (TimeInterval, @escaping @MainActor () -> Void) -> () -> Void = { delay, action in
-            let item = DispatchWorkItem { MainActor.assumeIsolated { action() } }
-            DispatchQueue.main.asyncAfter(deadline: .now() + delay, execute: item)
-            return { item.cancel() }
-        },
+        schedule: @escaping RoutingSchedule = scheduleRoutingDeadline,
+        editorContext: (() -> UserInteractionContext)? = nil,
         onOpenSettings: @escaping @MainActor @Sendable () -> Void,
         onCreateRule: ((String, OpenDestination, @escaping (OpenDestinationID?) -> Void) -> Void)? = nil
     ) {
         self.browserRepository = browserRepository
         self.destinationLauncher = destinationLauncher
         self.chooser = chooser
+        self.activator = activator
+        self.editorContext = editorContext ?? { UserInteractionContext(.ruleEditor, isInFront: { false }, bringToFront: onOpenSettings) }
         self.routingPolicy = routingPolicy
         self.routingPreferencesStore = routingPreferencesStore
         self.appLanguageStore = appLanguageStore
@@ -81,11 +76,8 @@ final class LinkRoutingCoordinator {
     }
 
     @discardableResult
-    func route(
-        _ link: IncomingLink,
-        completion: @escaping @MainActor @Sendable () -> Void
-    ) -> Task<Void, Never> {
-        let request = Request(link: link, completion: completion)
+    func route(_ request: RoutingRequest) -> Task<Void, Never> {
+        let link = request.link
         return Task { [weak self] in
             await withTaskCancellationHandler {
                 guard let self, !Task.isCancelled else { request.finish(); return }
@@ -98,7 +90,7 @@ final class LinkRoutingCoordinator {
                 case let .open(id, _): target = settings.alwaysShowChooser ? nil : id
                 }
                 if self.needsDiscovery(for: target), let scan = self.browserRepository.discoveryTask {
-                    guard await self.waitForDiscovery(scan, target: target, request: request, recoveryPlan: plan) else { return }
+                    guard await self.waitForDiscovery(scan, request: request, recoveryPlan: plan) else { return }
                 } else if self.browserRepository.enabledBrowsers.isEmpty, !self.browserRepository.discoveryResult.wasAccepted {
                     self.presentBrowserOperationFailure(self.browserRepository.discoveryResult, for: request)
                     return
@@ -118,7 +110,7 @@ final class LinkRoutingCoordinator {
         return browserRepository.enabledBrowsers.isEmpty
     }
 
-    private func refresh(for request: Request) -> Bool {
+    private func refresh(for request: RoutingRequest) -> Bool {
         guard !request.finished else { return false }
         let result = browserRepository.refreshInstallations()
         guard result.wasAccepted else {
@@ -128,7 +120,7 @@ final class LinkRoutingCoordinator {
         return true
     }
 
-    private func presentRoutedLink(_ request: Request, plan: RoutingPlan) {
+    private func presentRoutedLink(_ request: RoutingRequest, plan: RoutingPlan) {
         guard refresh(for: request) else { return }
         switch browserRepository.availability {
         case .ready:
@@ -159,83 +151,98 @@ final class LinkRoutingCoordinator {
         }
     }
 
-    private func presentDiscoveryRecovery(for request: Request, plan: RoutingPlan, timedOut: Bool = false) {
+    private func presentDiscoveryRecovery(for request: RoutingRequest, plan: RoutingPlan) {
         presentRecovery(
-            message: appLanguageStore.text(timedOut
-                ? "Browser discovery timed out. Rescan or add a browser in Settings."
-                : "No browser apps were found. Rescan or add one in Settings."),
+            message: appLanguageStore.text("No browser apps were found. Rescan or add one in Settings."),
             primaryTitle: appLanguageStore.text("Rescan"), for: request
         ) { [weak self] in
             guard let self else { request.finish(); return }
-            // An explicit retry starts a new wait; incidental refreshes never do.
-            request.discoveryDeadline = nil
-            let scan = browserRepository.rescan()
-            Task { [weak self] in
-                guard let self else { request.finish(); return }
-                if await waitForDiscovery(scan, target: nil, request: request, recoveryPlan: plan) {
-                    presentRoutedLink(request, plan: plan)
-                }
+            rescan(for: request, plan: plan)
+        }
+    }
+
+    private func rescan(for request: RoutingRequest, plan: RoutingPlan) {
+        request.enter(.preparingScan)
+        request.discoveryDeadline = nil
+        let scan = browserRepository.rescan()
+        Task { [weak self] in
+            guard let self else { request.finish(); return }
+            if await waitForDiscovery(scan, request: request, recoveryPlan: plan) {
+                presentRoutedLink(request, plan: plan)
             }
         }
     }
 
-    private func presentBrowserOperationFailure(_ result: BrowserMutationResult, for request: Request) {
-        presentRecovery(
-            message: result.message(using: appLanguageStore),
-            primaryTitle: appLanguageStore.text("Open Settings"), for: request, offersSettings: false
-        ) { [weak self] in
-            self?.onOpenSettings()
-            request.finish()
-        }
+    private func presentBrowserOperationFailure(_ result: BrowserMutationResult, for request: RoutingRequest) {
+        presentRecovery(message: result.message(using: appLanguageStore), for: request)
     }
 
-    private func presentBrowserChooser(for request: Request, mayWait: Bool = true) {
+    private func presentBrowserChooser(for request: RoutingRequest, afterScanTimeout plan: RoutingPlan? = nil) {
         guard refresh(for: request) else { return }
-        guard !catalog.destinations.isEmpty else {
-            let plan = RoutingPlan.choose(reason: .noMatchingRule)
-            if mayWait, let scan = browserRepository.discoveryTask {
+        let destinations = catalog.destinations.filter { $0.mode.supports(request.link.url) }
+        if destinations.isEmpty, plan == nil {
+            let fallbackPlan = RoutingPlan.choose(reason: .noMatchingRule)
+            if let scan = browserRepository.discoveryTask {
+                request.enter(.preparingScan)
                 Task { [weak self] in
                     guard let self else { request.finish(); return }
-                    if await waitForDiscovery(scan, target: nil, request: request, recoveryPlan: plan) {
-                        presentBrowserChooser(for: request, mayWait: false)
+                    if await waitForDiscovery(scan, request: request, recoveryPlan: fallbackPlan) {
+                        presentRoutedLink(request, plan: fallbackPlan)
                     }
                 }
             } else {
-                presentRoutedLink(request, plan: plan)
+                presentRoutedLink(request, plan: fallbackPlan)
             }
             return
         }
-        let step = request.nextStep()
+        let context = panelContext(.chooser)
+        request.enter(.awaitingUser(context))
         let createRule: ((String, OpenDestination) -> Void)? = onCreateRule.map { requestRuleCreation in
             { [weak self] host, destination in
-                guard request.claim(step) else { return }
-                let editingStep = request.nextStep()
+                guard request.isAwaiting(context) else { return }
+                guard let self else { request.finish(); return }
+                let editor = editorContext()
+                request.enter(.awaitingUser(editor))
                 requestRuleCreation(host, destination) { [weak self] savedDestinationID in
-                    guard request.claim(editingStep) else { return }
+                    guard request.isAwaiting(editor) else { return }
                     guard let self else { request.finish(); return }
+                    request.enter(.preparingScan)
                     request.discoveryDeadline = nil
                     if let savedDestinationID {
-                        self.open(request, destinationID: savedDestinationID, recordsManualSelection: true)
+                        open(request, destinationID: savedDestinationID, recordsManualSelection: true)
                     } else {
-                        self.presentBrowserChooser(for: request)
+                        presentBrowserChooser(for: request)
                     }
                 }
             }
         }
+        let rescanAction: (() -> Void)? = plan.map { plan in
+            { [weak self] in
+                guard request.isAwaiting(context) else { return }
+                guard let self else { request.finish(); return }
+                rescan(for: request, plan: plan)
+            }
+        }
         chooser.present(
-            link: request.link, destinations: catalog.destinations,
+            link: request.link, destinations: destinations,
             recentBrowserID: browserRepository.recentBrowserIdentifier,
             routingHint: routingPolicy.chooserHint(for: request.link.url, settings: routingPreferencesStore.settings),
-            onCreateRule: createRule
+            onRescan: destinations.isEmpty ? rescanAction : nil, onCreateRule: createRule
         ) { [weak self] destination in
-            guard request.claim(step) else { return }
+            guard request.isAwaiting(context) else { return }
             guard let self, let destination else { request.finish(); return }
+            request.enter(.preparingScan)
             request.discoveryDeadline = nil
             open(request, destinationID: destination.id, recordsManualSelection: true)
         }
     }
 
-    private func presentUnavailableDestinationRecovery(_ id: OpenDestinationID, for request: Request) {
+    private func panelContext(_ surface: UserInteractionSurface) -> UserInteractionContext {
+        UserInteractionContext(surface, isInFront: { [weak chooser] in chooser?.isInFront == true },
+                               bringToFront: { [weak chooser] in chooser?.bringToFront() })
+    }
+
+    private func presentUnavailableDestinationRecovery(_ id: OpenDestinationID, for request: RoutingRequest) {
         presentRecovery(
             message: appLanguageStore.format("Saved destination %@ is unavailable.", id.browserID),
             primaryTitle: appLanguageStore.text("Choose Another Browser"), for: request
@@ -248,7 +255,7 @@ final class LinkRoutingCoordinator {
     }
 
     private func open(
-        _ request: Request,
+        _ request: RoutingRequest,
         destinationID: OpenDestinationID,
         recordsManualSelection: Bool,
         mayWait: Bool = true
@@ -258,7 +265,7 @@ final class LinkRoutingCoordinator {
             if mayWait, let scan = browserRepository.discoveryTask {
                 Task { [weak self] in
                     guard let self else { request.finish(); return }
-                    if await waitForDiscovery(scan, target: destinationID, request: request) {
+                    if await waitForDiscovery(scan, request: request) {
                         open(request, destinationID: destinationID, recordsManualSelection: recordsManualSelection, mayWait: false)
                     }
                 }
@@ -267,60 +274,104 @@ final class LinkRoutingCoordinator {
             }
             return
         }
-        let step = request.nextStep()
-        destinationLauncher.open(request.link.url, in: destination) { [weak self] success in
-            guard request.claim(step) else { return }
+        let token = LaunchToken()
+        request.enter(.launching(token))
+        destinationLauncher.open(request.link.url, in: destination, token: token) { [weak self] outcome in
+            guard case .launching(token) = request.phase else { return }
             guard let self else { request.finish(); return }
-            if success {
-                if recordsManualSelection { browserRepository.recordSelection(destination.browser) }
-                // Delivery and the existing OS activation barrier remain separate.
-                let settling = request.nextStep()
-                destinationLauncher.whenActivationSettles {
-                    if request.isCurrent(settling) { request.finish() }
+            switch outcome {
+            case let .accepted(target):
+                let activation = ActivationToken()
+                request.enter(.settlingActivation(activation))
+                activator.activate(target, token: activation) { [weak self] settlement in
+                    guard case .settlingActivation(activation) = request.phase else { return }
+                    guard let self else { request.finish(); return }
+                    switch settlement {
+                    case .targetExitedEarly:
+                        presentLaunchRecovery(for: request, destination: destination, recordsManualSelection: recordsManualSelection,
+                                              unknown: .targetExitedBeforeActivation, termination: target.coldLaunchObservation?.terminationRecord)
+                    case .activated, .manuallyReleased, .settleTimedOut, .notRequired:
+                        if recordsManualSelection { browserRepository.recordSelection(destination.browser) }
+                        request.finish(afterFocusHandoff: settlement == .activated)
+                    }
                 }
-                return
-            }
-            presentRecovery(
-                message: destination.mode == .privateBrowsing
-                    ? appLanguageStore.format("%@ could not be opened in Private mode.", destination.browser.name)
-                    : appLanguageStore.format("%@ could not be opened.", destination.browser.name),
-                primaryTitle: appLanguageStore.text("Try Again"), for: request
-            ) { [weak self] in
-                guard let self else { request.finish(); return }
-                request.discoveryDeadline = nil
-                open(request, destinationID: destinationID, recordsManualSelection: recordsManualSelection)
+            case let .failedBeforeDelivery(reason):
+                AppLog.routing.error("Browser rejected launch before delivery: \(String(describing: reason), privacy: .public)")
+                presentLaunchRecovery(for: request, destination: destination, recordsManualSelection: recordsManualSelection)
+            case let .deliveryUnknown(reason):
+                presentLaunchRecovery(for: request, destination: destination, recordsManualSelection: recordsManualSelection, unknown: reason)
             }
         }
     }
 
+    private func presentLaunchRecovery(for request: RoutingRequest, destination: OpenDestination,
+                                       recordsManualSelection: Bool, unknown: UnknownDeliveryReason? = nil,
+                                       termination: ProcessTerminationRecord? = nil) {
+        var message: String
+        if let unknown {
+            message = appLanguageStore.format(destination.mode == .privateBrowsing
+                ? "Could not confirm whether %@ opened the link in Private mode."
+                : "Could not confirm whether %@ opened the link in Normal mode.", destination.browser.name)
+            var diagnostic = unknown
+            if let termination, termination.reason == .uncaughtSignal { diagnostic = .processTerminatedBySignal(signal: termination.status) }
+            else if let termination, termination.status != 0 { diagnostic = .processExitedUnconfirmed(exitCode: termination.status) }
+            switch diagnostic {
+            case let .processExitedUnconfirmed(code): message += " " + appLanguageStore.format("Exit code %d.", code)
+            case let .processTerminatedBySignal(signal): message += " " + appLanguageStore.format("Terminated by signal %d.", signal)
+            case let .workspaceError(domain, code): message += " " + appLanguageStore.format("System error %@ (%ld).", domain, code)
+            default: break
+            }
+        } else {
+            message = appLanguageStore.format(destination.mode == .privateBrowsing
+                ? "%@ could not be opened in Private mode." : "%@ could not be opened.", destination.browser.name)
+        }
+        presentRecovery(message: message, primaryTitle: appLanguageStore.text(unknown == nil ? "Try Again" : "Open Again"),
+                        for: request, primaryIsDefault: unknown == nil, offersChooser: true) { [weak self] in
+            guard let self else { request.finish(); return }
+            open(request, destinationID: destination.id, recordsManualSelection: recordsManualSelection)
+        }
+    }
+
     private func presentRecovery(
-        message: String, primaryTitle: String, for request: Request, offersSettings: Bool = true,
-        action: @escaping @MainActor () -> Void
+        message: String, primaryTitle: String? = nil, for request: RoutingRequest,
+        primaryIsDefault: Bool = true, offersChooser: Bool = false,
+        action: (@MainActor () -> Void)? = nil
     ) {
         guard !request.finished else { return }
-        let step = request.nextStep()
-        chooser.presentRecovery(
-            message: message, source: request.link.source,
-            primaryAction: ChooserRecoveryAction(title: primaryTitle) {
-                guard request.claim(step) else { return }
-                action()
-            },
-            secondaryAction: offersSettings ? ChooserRecoveryAction(title: appLanguageStore.text("Open Settings")) { [weak self] in
-                guard request.claim(step) else { return }
-                self?.onOpenSettings()
-                request.finish()
-            } : nil,
-            onCancel: {
-                if request.isCurrent(step) { request.finish() }
+        let context = panelContext(.recovery)
+        request.enter(.awaitingUser(context))
+        func recoveryAction(_ title: String, isDefault: Bool = false, _ body: @escaping @MainActor () -> Void) -> ChooserRecoveryAction {
+            ChooserRecoveryAction(title: title, isDefault: isDefault) {
+                guard request.isAwaiting(context) else { return }
+                request.enter(.preparingScan)
+                request.discoveryDeadline = nil
+                body()
             }
-        )
+        }
+        var actions: [ChooserRecoveryAction] = []
+        if let primaryTitle, let action { actions.append(recoveryAction(primaryTitle, isDefault: primaryIsDefault, action)) }
+        if offersChooser {
+            actions.append(recoveryAction(appLanguageStore.text("Choose Another Browser"), isDefault: !primaryIsDefault) { [weak self] in
+                guard let self else { request.finish(); return }
+                presentBrowserChooser(for: request)
+            })
+        }
+        let settings = ChooserRecoveryAction(title: appLanguageStore.text("Copy Link and Open Settings"), isDefault: actions.isEmpty) { [weak self] in
+            guard request.isAwaiting(context) else { return }
+            self?.onOpenSettings()
+            request.finish()
+        }
+        chooser.presentRecovery(link: request.link, message: message, actions: actions, copyAndOpenSettings: settings) {
+            if request.isAwaiting(context) { request.finish() }
+        }
     }
 
     private func waitForDiscovery(
-        _ scan: Task<BrowserMutationResult, Never>, target: OpenDestinationID?, request: Request,
+        _ scan: Task<BrowserMutationResult, Never>, request: RoutingRequest,
         recoveryPlan: RoutingPlan = .choose(reason: .noMatchingRule)
     ) async -> Bool {
         guard !request.finished else { return false }
+        request.enter(.preparingScan)
         let deadline = request.discoveryDeadline ?? (now() + 2)
         request.discoveryDeadline = deadline
         let waiter = ScanWait()
@@ -339,44 +390,11 @@ final class LinkRoutingCoordinator {
             guard result.wasAccepted else { presentBrowserOperationFailure(result, for: request); return false }
             return true
         case .timedOut:
-            if let target { presentUnavailableDestinationRecovery(target, for: request) }
-            else { presentDiscoveryRecovery(for: request, plan: recoveryPlan, timedOut: true) }
+            presentBrowserChooser(for: request, afterScanTimeout: recoveryPlan)
             return false
         case .cancelled:
             request.finish()
             return false
-        }
-    }
-
-    @MainActor
-    private final class Request {
-        let link: IncomingLink
-        private let completion: @MainActor @Sendable () -> Void
-        private var step = 0
-        private(set) var finished = false
-        var discoveryDeadline: TimeInterval?
-        var cancelWait: (() -> Void)?
-
-        init(link: IncomingLink, completion: @escaping @MainActor @Sendable () -> Void) {
-            self.link = link
-            self.completion = completion
-        }
-
-        @discardableResult
-        func nextStep() -> Int { step += 1; return step }
-        func isCurrent(_ expected: Int) -> Bool { !finished && step == expected }
-        func claim(_ expected: Int) -> Bool {
-            guard isCurrent(expected) else { return false }
-            nextStep()
-            return true
-        }
-
-        func finish() {
-            guard !finished else { return }
-            finished = true
-            cancelWait?()
-            cancelWait = nil
-            completion()
         }
     }
 

@@ -20,9 +20,9 @@ final class AppDelegateOpenFilesTests: XCTestCase {
                 let fixture = try OpenFilesFixture()
                 defer { fixture.cleanup() }
                 var received: [IncomingLink] = []
-                let handler: URLRouter.URLHandler = { link, completion in
-                    received.append(link)
-                    completion()
+                let handler: URLRouter.URLHandler = { request in
+                    received.append(request.link)
+                    request.finish()
                 }
                 if warm { fixture.router.setHandler(handler) }
                 fixture.delegate.application(NSApplication.shared, openFiles: batch.files.map { "/tmp/" + $0 })
@@ -49,9 +49,9 @@ final class AppDelegateOpenFilesTests: XCTestCase {
 
         var received: [URL] = []
         var completions: [@MainActor @Sendable () -> Void] = []
-        fixture.router.setHandler { link, completion in
-            received.append(link.url)
-            completions.append(completion)
+        fixture.router.setHandler { request in
+            received.append(request.link.url)
+            completions.append(request.finish)
         }
         fixture.delegate.application(NSApplication.shared, openFiles: [last])
         XCTAssertEqual(received, [URL(fileURLWithPath: first)])
@@ -76,17 +76,17 @@ final class AppDelegateOpenFilesTests: XCTestCase {
         let launcher = OpenFilesNoLaunch()
         let coordinator = LinkRoutingCoordinator(
             browserRepository: fixture.repository, destinationLauncher: launcher, chooser: chooser,
+            activator: ImmediateTestActivator(),
             routingPreferencesStore: fixture.routing, appLanguageStore: fixture.language, onOpenSettings: {}
         )
         var tasks: [Task<Void, Never>] = []
-        var completed = 0
+        var requests: [RoutingRequest] = []
+        var completed: Int { requests.filter(\.finished).count }
         fixture.delegate.application(NSApplication.shared, openFiles: ["/tmp/first.html", "/tmp/second.htm"])
         XCTAssertEqual(fixture.replies.values, [.success])
-        fixture.router.setHandler { link, completion in
-            tasks.append(coordinator.route(link) {
-                completed += 1
-                completion()
-            })
+        fixture.router.setHandler { request in
+            requests.append(request)
+            tasks.append(coordinator.route(request))
         }
         try await XCTUnwrap(tasks.first).value
         XCTAssertEqual(panels.count, 1)
@@ -161,10 +161,9 @@ private struct OpenFilesLoginService: LaunchItemService {
 @MainActor
 private final class OpenFilesNoLaunch: DestinationLaunching {
     var openCount = 0
-    func open(_ url: URL, in destination: OpenDestination, completion: @escaping @MainActor @Sendable (Bool) -> Void) {
+    func open(_ url: URL, in destination: OpenDestination, token: LaunchToken, completion: @escaping @MainActor @Sendable (LaunchOutcome) -> Void) {
         openCount += 1
         XCTFail("Cancellation must not launch a browser")
-        completion(false)
+        completion(.failedBeforeDelivery(.destinationUnavailable))
     }
-    func whenActivationSettles(_ completion: @escaping @MainActor @Sendable () -> Void) { completion() }
 }

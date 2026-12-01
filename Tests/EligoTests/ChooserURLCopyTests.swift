@@ -109,7 +109,7 @@ final class ChooserURLCopyTests: XCTestCase {
             pasteboard.rejectedText = refusesWrite ? url.absoluteString : nil
 
             XCTAssertTrue(button.accessibilityPerformPress())
-            // 写入失败时允许已清空的剪贴板留空，以免为回写旧文本读取用户数据。
+            // A failed write may leave the pasteboard empty. Restoring its previous text would require reading the user's clipboard.
             XCTAssertEqual(pasteboard.board.string(forType: .string), refusesWrite ? nil : url.absoluteString)
             XCTAssertEqual(button.toolTip, refusesWrite ? "Copy Full Link" : "Link copied")
         }

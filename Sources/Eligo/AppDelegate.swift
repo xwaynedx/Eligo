@@ -8,26 +8,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let appLanguageStore: AppLanguageStore
     private let launchAtLoginController: LaunchAtLoginController
     private let defaultBrowserController: DefaultBrowserController
+    private let activator = NSRunningApplicationActivator()
     private let browserLauncher = BrowserLauncher()
     private let applicationPresentationController = ApplicationPresentationController()
-    private lazy var chooserWindowController = ChooserWindowController(appLanguageStore: appLanguageStore)
+    private lazy var chooserWindowController = ChooserWindowController(appLanguageStore: appLanguageStore, isStatusItemClick: { [weak self] in
+        self?.menuBarController?.isStatusItemClick($0) == true
+    })
     private lazy var applicationMenuController = ApplicationMenuController(appLanguageStore: appLanguageStore)
     private let urlRouter: URLRouter
     private let replyToOpenOrPrint: (NSApplication, NSApplication.DelegateReply) -> Void
     private var menuBarController: MenuBarController?
-    private var settingsWindowController: SettingsWindowController?
+    private lazy var settingsWindowController = SettingsWindowController(
+        browserRepository: browserRepository,
+        routingPreferencesStore: routingPreferencesStore,
+        appLanguageStore: appLanguageStore,
+        launchAtLoginController: launchAtLoginController,
+        defaultBrowserController: defaultBrowserController,
+        applicationPresentationController: applicationPresentationController
+    )
     private var aboutWindowController: AboutWindowController?
     private var welcomeWindowController: WelcomeWindowController?
     private lazy var linkRoutingCoordinator = LinkRoutingCoordinator(
         browserRepository: browserRepository,
         destinationLauncher: browserLauncher,
         chooser: chooserWindowController,
+        activator: activator,
         routingPolicy: RoutingPolicy(),
         routingPreferencesStore: routingPreferencesStore,
         appLanguageStore: appLanguageStore,
+        editorContext: { [settingsWindowController] in settingsWindowController.pendingRuleContext },
         onOpenSettings: { [weak self] in self?.showSettings() },
         onCreateRule: { [weak self] host, destination, completion in
-            self?.settingsWindowController?.requestRuleFromChooser(
+            self?.settingsWindowController.requestRuleFromChooser(
                 host: host, destination: destination, completion: completion
             )
         }
@@ -62,16 +74,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         applicationMenuController.install()
         LaunchServicesBrowserManager.registerCurrentApplication()
         installURLHandler()
-        installURLRouterHandler()
 
-        settingsWindowController = SettingsWindowController(
-            browserRepository: browserRepository,
-            routingPreferencesStore: routingPreferencesStore,
-            appLanguageStore: appLanguageStore,
-            launchAtLoginController: launchAtLoginController,
-            defaultBrowserController: defaultBrowserController,
-            applicationPresentationController: applicationPresentationController
-        )
         aboutWindowController = AboutWindowController(appLanguageStore: appLanguageStore)
         welcomeWindowController = WelcomeWindowController(
             appLanguageStore: appLanguageStore,
@@ -96,11 +99,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onShowWelcomeGuide: { [weak self] in self?.showWelcomeGuide() },
             routingPreferencesStore: routingPreferencesStore,
             appLanguageStore: appLanguageStore,
+            router: urlRouter, activator: activator,
             onQuit: {
                 NSApp.terminate(nil)
             }
         )
 
+        installURLRouterHandler()
         presentSetupGuideIfActivationIncomplete()
 
         AppLog.app.info("Eligo launched")
@@ -123,8 +128,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func installURLRouterHandler() {
-        urlRouter.setHandler { [weak self] link, completion in
-            self?.linkRoutingCoordinator.route(link, completion: completion)
+        urlRouter.setHandler { [weak self] request in
+            guard let self else { request.finish(); return }
+            linkRoutingCoordinator.route(request)
         }
     }
 
@@ -184,12 +190,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// The complete page's "Add Your First Rule" follow-through: land the
     /// user directly on the Rules tab, mirroring `requestRuleFromChooser`.
     private func showSettingsRevealingRules() {
-        settingsWindowController?.selectedSection = .rules
+        settingsWindowController.selectedSection = .rules
         showSettings()
     }
 
     private func showSettings() {
-        settingsWindowController?.show()
+        settingsWindowController.show()
     }
 
     private func showAbout() {

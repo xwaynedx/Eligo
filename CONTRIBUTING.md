@@ -41,6 +41,7 @@ The script tests use temporary repositories and command stubs for installation, 
 ## Conventions
 
 - Use a short English [Conventional Commits](https://www.conventionalcommits.com/) subject and write any commit body in English.
+- Write comments in English in both source code and tests.
 - Terminology follows [CONTEXT.md](CONTEXT.md), the canonical glossary for product, code, tests, and documentation. Prefer its terms (Browser Chooser, Open Destination, Domain Rule, …) over inventing synonyms.
 
 ## Releases

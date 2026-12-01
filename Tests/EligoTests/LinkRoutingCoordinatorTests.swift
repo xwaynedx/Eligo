@@ -32,6 +32,7 @@ final class LinkRoutingCoordinatorTests: XCTestCase {
         var completed = 0
         let coordinator = LinkRoutingCoordinator(
             browserRepository: repository, destinationLauncher: launcher, chooser: chooser,
+            activator: ImmediateTestActivator(),
             routingPreferencesStore: store, appLanguageStore: makeEnglishAppLanguageStore(),
             onOpenSettings: {}, onCreateRule: { host, destination, completion in
                 session.onChooserRuleFinished = completion
@@ -70,6 +71,7 @@ final class LinkRoutingCoordinatorTests: XCTestCase {
         var completed = 0
         let coordinator = LinkRoutingCoordinator(
             browserRepository: repository, destinationLauncher: launcher, chooser: chooser,
+            activator: ImmediateTestActivator(),
             routingPreferencesStore: makeIsolatedRoutingPreferencesStore(), appLanguageStore: makeEnglishAppLanguageStore(),
             onOpenSettings: {}, onCreateRule: { _, _, completion in finishEditing = completion }
         )
@@ -101,6 +103,7 @@ final class LinkRoutingCoordinatorTests: XCTestCase {
         var completed = 0
         let coordinator = LinkRoutingCoordinator(
             browserRepository: repository, destinationLauncher: launcher, chooser: chooser,
+            activator: ImmediateTestActivator(),
             routingPreferencesStore: makeIsolatedRoutingPreferencesStore(),
             appLanguageStore: makeEnglishAppLanguageStore(), onOpenSettings: { settingsOpened += 1 }
         )
@@ -114,7 +117,8 @@ final class LinkRoutingCoordinatorTests: XCTestCase {
         XCTAssertEqual(repository.operationFeedback, .mutationRejected(.notFound))
         XCTAssertEqual(chooser.recoveryMessage,
             "That browser is no longer available. Open Settings to rescan and try again.")
-        XCTAssertEqual(chooser.primaryRecoveryAction?.title, "Open Settings")
+        XCTAssertEqual(chooser.primaryRecoveryAction?.title, "Copy Link and Open Settings")
+        XCTAssertEqual(chooser.primaryRecoveryAction?.isDefault, true)
         XCTAssertNil(chooser.secondaryRecoveryAction)
         XCTAssertTrue(launcher.openedDestinations.isEmpty)
         XCTAssertEqual(completed, 0)
@@ -145,6 +149,7 @@ final class LinkRoutingCoordinatorTests: XCTestCase {
         var completed = 0
         let coordinator = LinkRoutingCoordinator(
             browserRepository: repository, destinationLauncher: launcher, chooser: chooser,
+            activator: ImmediateTestActivator(),
             routingPreferencesStore: makeIsolatedRoutingPreferencesStore(),
             appLanguageStore: makeEnglishAppLanguageStore(), onOpenSettings: {}
         )
@@ -186,6 +191,7 @@ final class LinkRoutingCoordinatorTests: XCTestCase {
             var completed = 0
             let coordinator = LinkRoutingCoordinator(
                 browserRepository: repository, destinationLauncher: launcher, chooser: chooser,
+                activator: ImmediateTestActivator(),
                 routingPreferencesStore: makeIsolatedRoutingPreferencesStore(),
                 appLanguageStore: makeEnglishAppLanguageStore(), onOpenSettings: {}
             )
@@ -198,7 +204,7 @@ final class LinkRoutingCoordinatorTests: XCTestCase {
             await route.value
             XCTAssertEqual(chooser.recoveryMessage,
                 "Browser settings could not be saved. Your previous settings are unchanged. Try again.")
-            XCTAssertEqual(chooser.primaryRecoveryAction?.title, "Open Settings")
+            XCTAssertEqual(chooser.primaryRecoveryAction?.title, "Copy Link and Open Settings")
             XCTAssertNil(chooser.presentedURL)
             XCTAssertTrue(launcher.openedDestinations.isEmpty)
             XCTAssertTrue(repository.browsers.isEmpty)
@@ -232,6 +238,7 @@ final class LinkRoutingCoordinatorTests: XCTestCase {
         let launcher = RecordingDestinationLauncher(results: [true])
         let coordinator = LinkRoutingCoordinator(
             browserRepository: repository, destinationLauncher: launcher, chooser: chooser,
+            activator: ImmediateTestActivator(),
             routingPreferencesStore: store, appLanguageStore: makeEnglishAppLanguageStore(), onOpenSettings: {}
         )
         await coordinator.route(IncomingLink(url: URL(string: "https://example.com")!), completion: {}).value
@@ -254,13 +261,14 @@ final class LinkRoutingCoordinatorTests: XCTestCase {
             browserRepository: repository,
             destinationLauncher: RecordingDestinationLauncher(results: []),
             chooser: chooser,
+            activator: ImmediateTestActivator(),
             routingPreferencesStore: makeIsolatedRoutingPreferencesStore(),
             appLanguageStore: makeEnglishAppLanguageStore(),
             onOpenSettings: { settingsOpened += 1 }
         )
         await coordinator.route(IncomingLink(url: URL(string: "https://example.com")!)) { completed += 1 }.value
         XCTAssertEqual(chooser.recoveryMessage, "Saved browser settings could not be read. Reset Settings to repair them.")
-        XCTAssertEqual(chooser.primaryRecoveryAction?.title, "Open Settings")
+        XCTAssertEqual(chooser.primaryRecoveryAction?.title, "Copy Link and Open Settings")
         XCTAssertNil(chooser.secondaryRecoveryAction)
         XCTAssertEqual(scanner.scanCount, 0)
         XCTAssertEqual(completed, 0)
@@ -288,6 +296,7 @@ final class LinkRoutingCoordinatorTests: XCTestCase {
                 browserRepository: repository,
                 destinationLauncher: RecordingDestinationLauncher(results: []),
                 chooser: chooser,
+                activator: ImmediateTestActivator(),
                 routingPreferencesStore: makeIsolatedRoutingPreferencesStore(),
                 appLanguageStore: makeEnglishAppLanguageStore(), onOpenSettings: {}
             )
@@ -300,7 +309,7 @@ final class LinkRoutingCoordinatorTests: XCTestCase {
             XCTAssertEqual(chooser.recoveryMessage, corrupt
                 ? "Saved browser settings could not be read. Reset Settings to repair them."
                 : "Browser settings could not be saved. Your previous settings are unchanged. Try again.")
-            XCTAssertEqual(chooser.primaryRecoveryAction?.title, "Open Settings")
+            XCTAssertEqual(chooser.primaryRecoveryAction?.title, "Copy Link and Open Settings")
             chooser.cancelRecovery?()
             XCTAssertEqual(completed, 1)
         }
@@ -324,6 +333,7 @@ final class LinkRoutingCoordinatorTests: XCTestCase {
             var settingsOpened = 0
             let coordinator = LinkRoutingCoordinator(
                 browserRepository: repository, destinationLauncher: launcher, chooser: chooser,
+                activator: ImmediateTestActivator(),
                 routingPreferencesStore: makeIsolatedRoutingPreferencesStore(),
                 appLanguageStore: makeEnglishAppLanguageStore(), onOpenSettings: { settingsOpened += 1 }
             )
@@ -373,7 +383,7 @@ final class LinkRoutingCoordinatorTests: XCTestCase {
         let result = await repository.rescan().value
         XCTAssertEqual(result, .storageFailure(.unreadableConfiguration))
         await waitUntil { chooser.recoveryMessage != nil }
-        XCTAssertEqual(chooser.primaryRecoveryAction?.title, "Open Settings")
+        XCTAssertEqual(chooser.primaryRecoveryAction?.title, "Copy Link and Open Settings")
         XCTAssertFalse(repository.isScanning)
         chooser.cancelRecovery?()
         XCTAssertEqual(completed, 1)
@@ -401,7 +411,7 @@ final class LinkRoutingCoordinatorTests: XCTestCase {
         XCTAssertEqual(chooser.primaryRecoveryAction?.title, "Rescan")
         failEncoding = true
         chooser.primaryRecoveryAction?.perform()
-        await waitUntil { chooser.primaryRecoveryAction?.title == "Open Settings" }
+        await waitUntil { chooser.primaryRecoveryAction?.title == "Copy Link and Open Settings" }
         XCTAssertEqual(chooser.recoveryMessage, "Browser settings could not be saved. Your previous settings are unchanged. Try again.")
         XCTAssertEqual(completed, 0)
         chooser.cancelRecovery?()
@@ -421,6 +431,7 @@ final class LinkRoutingCoordinatorTests: XCTestCase {
             browserRepository: repository,
             destinationLauncher: RecordingDestinationLauncher(results: [true]),
             chooser: chooser,
+            activator: ImmediateTestActivator(),
             routingPreferencesStore: makeIsolatedRoutingPreferencesStore(),
             appLanguageStore: makeEnglishAppLanguageStore(),
             onOpenSettings: {}
@@ -461,6 +472,7 @@ final class LinkRoutingCoordinatorTests: XCTestCase {
             browserRepository: repository,
             destinationLauncher: RecordingDestinationLauncher(results: []),
             chooser: chooser,
+            activator: ImmediateTestActivator(),
             routingPreferencesStore: makeIsolatedRoutingPreferencesStore(),
             appLanguageStore: makeEnglishAppLanguageStore(),
             onOpenSettings: { settingsOpenCount += 1 }
@@ -472,7 +484,7 @@ final class LinkRoutingCoordinatorTests: XCTestCase {
         await routeTask.value
 
         XCTAssertEqual(chooser.recoveryMessage, "No browser apps were found. Rescan or add one in Settings.")
-        XCTAssertEqual(chooser.secondaryRecoveryAction?.title, "Open Settings")
+        XCTAssertEqual(chooser.secondaryRecoveryAction?.title, "Copy Link and Open Settings")
         XCTAssertEqual(completionCount, 0)
 
         chooser.secondaryRecoveryAction?.perform()
@@ -500,6 +512,7 @@ final class LinkRoutingCoordinatorTests: XCTestCase {
             browserRepository: repository,
             destinationLauncher: RecordingDestinationLauncher(results: []),
             chooser: chooser,
+            activator: ImmediateTestActivator(),
             routingPreferencesStore: makeIsolatedRoutingPreferencesStore(),
             appLanguageStore: makeEnglishAppLanguageStore(),
             onOpenSettings: {}
@@ -540,6 +553,7 @@ final class LinkRoutingCoordinatorTests: XCTestCase {
             browserRepository: repository,
             destinationLauncher: launcher,
             chooser: chooser,
+            activator: ImmediateTestActivator(),
             routingPreferencesStore: makeIsolatedRoutingPreferencesStore(),
             appLanguageStore: makeEnglishAppLanguageStore(),
             onOpenSettings: {}
@@ -584,6 +598,7 @@ final class LinkRoutingCoordinatorTests: XCTestCase {
             browserRepository: BrowserRepository(scanner: StubBrowserScanner(result: []), preferences: preferences, now: { now }),
             destinationLauncher: launcher,
             chooser: chooser,
+            activator: ImmediateTestActivator(),
             routingPreferencesStore: makeIsolatedRoutingPreferencesStore(),
             appLanguageStore: makeEnglishAppLanguageStore(),
             onOpenSettings: {}
@@ -611,6 +626,7 @@ final class LinkRoutingCoordinatorTests: XCTestCase {
             browserRepository: BrowserRepository(scanner: StubBrowserScanner(result: []), preferences: preferences, now: { now }),
             destinationLauncher: RecordingDestinationLauncher(results: []),
             chooser: chooser,
+            activator: ImmediateTestActivator(),
             routingPreferencesStore: makeIsolatedRoutingPreferencesStore(),
             appLanguageStore: makeEnglishAppLanguageStore(),
             onOpenSettings: {}
@@ -640,6 +656,7 @@ final class LinkRoutingCoordinatorTests: XCTestCase {
             browserRepository: BrowserRepository(scanner: StubBrowserScanner(result: []), preferences: preferences, now: { now }),
             destinationLauncher: RecordingDestinationLauncher(results: [false]),
             chooser: chooser,
+            activator: ImmediateTestActivator(),
             routingPreferencesStore: makeIsolatedRoutingPreferencesStore(),
             appLanguageStore: makeEnglishAppLanguageStore(),
             onOpenSettings: {}
@@ -663,6 +680,7 @@ final class LinkRoutingCoordinatorTests: XCTestCase {
             browserRepository: BrowserRepository(scanner: StubBrowserScanner(result: []), preferences: preferences),
             destinationLauncher: RecordingDestinationLauncher(results: [false]),
             chooser: chooser,
+            activator: ImmediateTestActivator(),
             routingPreferencesStore: makeIsolatedRoutingPreferencesStore(),
             appLanguageStore: makeEnglishAppLanguageStore(),
             onOpenSettings: {}
@@ -695,6 +713,7 @@ final class LinkRoutingCoordinatorTests: XCTestCase {
             browserRepository: repository,
             destinationLauncher: RecordingDestinationLauncher(results: []),
             chooser: chooser,
+            activator: ImmediateTestActivator(),
             routingPreferencesStore: makeIsolatedRoutingPreferencesStore(),
             appLanguageStore: makeEnglishAppLanguageStore(),
             onOpenSettings: {}
@@ -733,6 +752,7 @@ final class LinkRoutingCoordinatorTests: XCTestCase {
             browserRepository: repository,
             destinationLauncher: RecordingDestinationLauncher(results: []),
             chooser: chooser,
+            activator: ImmediateTestActivator(),
             routingPreferencesStore: makeIsolatedRoutingPreferencesStore(),
             appLanguageStore: makeEnglishAppLanguageStore(),
             onOpenSettings: {}
@@ -766,6 +786,7 @@ final class LinkRoutingCoordinatorTests: XCTestCase {
             browserRepository: repository,
             destinationLauncher: RecordingDestinationLauncher(results: []),
             chooser: chooser,
+            activator: ImmediateTestActivator(),
             routingPreferencesStore: makeIsolatedRoutingPreferencesStore(),
             appLanguageStore: makeEnglishAppLanguageStore(),
             onOpenSettings: {}
@@ -801,6 +822,7 @@ final class LinkRoutingCoordinatorTests: XCTestCase {
             browserRepository: BrowserRepository(scanner: StubBrowserScanner(result: []), preferences: preferences, now: Date.init),
             destinationLauncher: launcher,
             chooser: chooser,
+            activator: ImmediateTestActivator(),
             routingPreferencesStore: store,
             appLanguageStore: makeEnglishAppLanguageStore(),
             onOpenSettings: {}
@@ -834,6 +856,7 @@ final class LinkRoutingCoordinatorTests: XCTestCase {
             browserRepository: BrowserRepository(scanner: StubBrowserScanner(result: []), preferences: preferences, now: Date.init),
             destinationLauncher: RecordingDestinationLauncher(results: []),
             chooser: chooser,
+            activator: ImmediateTestActivator(),
             routingPreferencesStore: store,
             appLanguageStore: makeEnglishAppLanguageStore(),
             onOpenSettings: {}
@@ -865,6 +888,7 @@ final class LinkRoutingCoordinatorTests: XCTestCase {
             browserRepository: BrowserRepository(scanner: StubBrowserScanner(result: []), preferences: preferences, now: Date.init),
             destinationLauncher: launcher,
             chooser: chooser,
+            activator: ImmediateTestActivator(),
             routingPreferencesStore: store,
             appLanguageStore: makeEnglishAppLanguageStore(),
             onOpenSettings: {}
@@ -901,6 +925,7 @@ final class LinkRoutingCoordinatorTests: XCTestCase {
                 browserRepository: BrowserRepository(scanner: StubBrowserScanner(result: []), preferences: preferences, now: Date.init),
                 destinationLauncher: launcher,
                 chooser: chooser,
+                activator: ImmediateTestActivator(),
                 routingPreferencesStore: store,
                 appLanguageStore: makeEnglishAppLanguageStore(),
                 onOpenSettings: {}
@@ -965,11 +990,15 @@ private final class RecordingBrowserChooser: BrowserChoosing {
     var createRule: ((String, OpenDestination) -> Void)?
     var routingHint: ChooserRoutingHint?
 
+    var isInFront = true
+    func bringToFront() { isInFront = true }
+
     func present(
         link: IncomingLink,
         destinations: [OpenDestination],
         recentBrowserID: Browser.ID?,
         routingHint: ChooserRoutingHint?,
+        onRescan: (() -> Void)?,
         onCreateRule: ((String, OpenDestination) -> Void)?,
         completion: @escaping (OpenDestination?) -> Void
     ) {
@@ -983,23 +1012,20 @@ private final class RecordingBrowserChooser: BrowserChoosing {
     }
 
     func presentRecovery(
-        message: String,
-        source: LinkSource?,
-        primaryAction: ChooserRecoveryAction,
-        secondaryAction: ChooserRecoveryAction?,
+        link: IncomingLink, message: String, actions: [ChooserRecoveryAction], copyAndOpenSettings: ChooserRecoveryAction,
         onCancel: @escaping @MainActor @Sendable () -> Void
     ) {
         recoveryMessage = message
-        recoverySource = source
-        primaryRecoveryAction = primaryAction
-        secondaryRecoveryAction = secondaryAction
+        recoverySource = link.source
+        let buttons = actions + [copyAndOpenSettings]
+        primaryRecoveryAction = buttons.first
+        secondaryRecoveryAction = buttons.dropFirst().first
         cancelRecovery = onCancel
     }
 }
 
 @MainActor
 final class RecordingDestinationLauncher: DestinationLaunching {
-    func whenActivationSettles(_ completion: @escaping @MainActor @Sendable () -> Void) { completion() }
 
     private var results: [Bool]
     private(set) var openedDestinations: [OpenDestination] = []
@@ -1013,11 +1039,29 @@ final class RecordingDestinationLauncher: DestinationLaunching {
     func open(
         _ url: URL,
         in destination: OpenDestination,
-        completion: @escaping @MainActor @Sendable (Bool) -> Void
+        token: LaunchToken, completion: @escaping @MainActor @Sendable (LaunchOutcome) -> Void
     ) {
         openedDestinations.append(destination)
         openedURLs.append(url)
         beforeCompletion?()
-        completion(results.isEmpty ? false : results.removeFirst())
+        let succeeds = !results.isEmpty && results.removeFirst()
+        completion(succeeds ? .accepted(LaunchTargetInfo(bundleIdentifier: destination.browser.id, isColdLaunch: false))
+                   : .failedBeforeDelivery(.destinationUnavailable))
+    }
+}
+
+@MainActor
+final class ImmediateTestActivator: ApplicationActivating {
+    func activate(_ target: LaunchTargetInfo, token: ActivationToken, completion: @escaping (ActivationSettlement) -> Void) {
+        completion(.notRequired)
+    }
+    func releaseManually(token: ActivationToken) { XCTFail("No activation is pending") }
+}
+
+@MainActor
+extension LinkRoutingCoordinator {
+    @discardableResult
+    func route(_ link: IncomingLink, completion: @escaping @MainActor @Sendable () -> Void) -> Task<Void, Never> {
+        route(RoutingRequest(link: link, completion: completion))
     }
 }

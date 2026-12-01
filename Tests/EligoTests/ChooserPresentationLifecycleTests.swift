@@ -137,10 +137,11 @@ final class ChooserPresentationLifecycleTests: XCTestCase {
 
     func testInsideAndPredatingClicksDoNotDismissOrSwallowInput() throws {
         let mouse = ChooserMouseEventSource()
+        let statusWindow = NSPanel(contentRect: .zero, styleMask: [], backing: .buffered, defer: false)
         var panel: NSPanel?
         let controller = ChooserWindowController(
             appLanguageStore: makeEnglishAppLanguageStore(), displayPanel: { panel = $0 },
-            mouseEvents: mouse.events, now: { mouse.now }
+            mouseEvents: mouse.events, isStatusItemClick: { $0.window === statusWindow }, now: { mouse.now }
         )
         var completions = 0
         present(controller) { _ in completions += 1 }
@@ -148,6 +149,9 @@ final class ChooserPresentationLifecycleTests: XCTestCase {
         for type in [NSEvent.EventType.leftMouseDown, .rightMouseDown, .otherMouseDown] {
             let inside = mouse.click(type, in: current)
             XCTAssertTrue(mouse.localHandlers[0](inside) === inside)
+            let statusClick = mouse.click(type, in: statusWindow)
+            XCTAssertTrue(mouse.localHandlers[0](statusClick) === statusClick)
+            mouse.globalHandlers[0](statusClick)
             for timestamp in [mouse.now - 1, mouse.now] {
                 let old = mouse.click(type, at: timestamp)
                 mouse.globalHandlers[0](old)

@@ -41,7 +41,7 @@ enum LinkSource: Equatable, Sendable {
         }
     }
 
-    /// 悬停时显示完整应用名，并在下一行显示可用的 bundle ID。
+    /// Shows the full app name on hover, with the bundle ID on the next line when available.
     var toolTip: String? {
         switch self {
         case let .app(sender):

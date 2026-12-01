@@ -4,6 +4,74 @@ import XCTest
 
 @MainActor
 final class ChooserKeyboardFocusTests: XCTestCase {
+    func testRecoveryKeyboardKeepsFocusedActionsAndDefaultSeparate() throws {
+        _ = NSApplication.shared
+        let board = NSPasteboard.withUniqueName()
+        defer { board.releaseGlobally() }
+        for settingsOnly in [false, true] {
+            for (key, characters, command) in [(UInt16(36), "\r", false), (76, "\u{3}", false), (36, "\r", true), (76, "\u{3}", true)] {
+                var panel: NSPanel?
+                var actions: [String] = []
+                let controller = ChooserWindowController(appLanguageStore: makeEnglishAppLanguageStore(),
+                    displayPanel: { panel = $0 }, mouseEvents: ChooserMouseEventSource().events, pasteboard: board)
+                let url = URL(string: "https://example.com/recovery")!
+                controller.presentRecovery(link: IncomingLink(url: url, source: .unknown), message: "Recovery required",
+                    actions: settingsOnly ? [] : [
+                        ChooserRecoveryAction(title: "Open Again") { actions.append("reopen") },
+                        ChooserRecoveryAction(title: "Choose Another Browser", isDefault: true) { actions.append("choose") }
+                    ], copyAndOpenSettings: ChooserRecoveryAction(title: "Copy Link and Open Settings", isDefault: settingsOnly) {
+                        XCTAssertEqual(board.string(forType: .string), url.absoluteString)
+                        actions.append("settings")
+                    }, onCancel: { actions.append("cancel") })
+                let window = try XCTUnwrap(panel)
+                window.orderFront(nil)
+                let root = try XCTUnwrap(window.initialFirstResponder)
+                XCTAssertTrue(window.firstResponder === root)
+                XCTAssertEqual(root.accessibilityLabel(), "Action needed")
+                XCTAssertEqual(root.accessibilityValue() as? String, "Recovery required")
+                func descendants(_ view: NSView) -> [NSView] { view.subviews.flatMap { [$0] + descendants($0) } }
+                let views = descendants(root)
+                let source = try XCTUnwrap(views.compactMap { $0 as? LinkSourceView }.first)
+                let title = try XCTUnwrap(views.compactMap { $0 as? URLTitleView }.first)
+                let message = try XCTUnwrap(views.compactMap { $0 as? NSTextField }.first { $0.stringValue == "Recovery required" })
+                root.layoutSubtreeIfNeeded()
+                XCTAssertEqual(source.frame.height, LinkSourceView.lineHeight)
+                XCTAssertEqual(source.frame.width, title.frame.width)
+                XCTAssertFalse(source.convert(source.bounds, to: root).intersects(title.convert(title.bounds, to: root)))
+                XCTAssertFalse(source.convert(source.bounds, to: root).intersects(message.convert(message.bounds, to: root)))
+                sendTab(to: window)
+                XCTAssertTrue(window.firstResponder === title.copyButton)
+                try pressActivationKey(36, characters: "\r", in: window)
+                XCTAssertEqual(board.string(forType: .string), url.absoluteString)
+                XCTAssertTrue(actions.isEmpty, "Focused Copy must not run the default action")
+                sendTab(to: window, backwards: true)
+                XCTAssertTrue(window.firstResponder === root)
+                let count = settingsOnly ? 5 : 7
+                for _ in 0..<count { sendTab(to: window) }
+                XCTAssertTrue(window.firstResponder === root, "Tab must cycle through every recovery control")
+                sendTab(to: window, backwards: true)
+                XCTAssertEqual((window.firstResponder as? NSButton)?.title, "Cancel")
+                XCTAssertTrue(window.makeFirstResponder(root))
+                try pressActivationKey(key, characters: characters, modifiers: command ? .command : [], in: window)
+                XCTAssertEqual(actions, [settingsOnly ? "settings" : "choose"])
+                XCTAssertFalse(window.isVisible)
+                withExtendedLifetime(controller) {}
+            }
+        }
+    }
+
+    func testScanTimeoutChooserCanTabToRescanAndActivateItFromTheKeyboard() throws {
+        for (key, characters) in [(UInt16(36), "\r"), (UInt16(49), " ")] {
+            var rescans = 0
+            let presentation = try makePresentation(browsers: [], onRescan: { rescans += 1 }) { _ in XCTFail("Rescan must keep the request") }
+            defer { presentation.pasteboard.releaseGlobally() }
+            for _ in 0..<3 { sendTab(to: presentation.panel) }
+            XCTAssertEqual((presentation.panel.firstResponder as? NSView)?.accessibilityIdentifier(), "chooser.rescan")
+            presentation.panel.sendEvent(chooserKeyEvent(keyCode: key, characters: characters, windowNumber: presentation.panel.windowNumber))
+            XCTAssertEqual(rescans, 1)
+        }
+    }
+
     func testCommandReturnAndVisibleRuleButtonUseCurrentSelection() throws {
         let browsers = makeBrowsers()
         for keyCode: UInt16 in [36, 76] {
@@ -441,7 +509,7 @@ final class ChooserKeyboardFocusTests: XCTestCase {
     }
 
     private func makePresentation(
-        browsers: [Browser], onCreateRule: ((String, OpenDestination) -> Void)? = nil,
+        browsers: [Browser], onRescan: (() -> Void)? = nil, onCreateRule: ((String, OpenDestination) -> Void)? = nil,
         showPanel: Bool = false,
         completion: @escaping (OpenDestination?) -> Void
     ) throws -> (controller: ChooserWindowController, panel: NSPanel, view: ChooserView, pasteboard: NSPasteboard) {
@@ -460,7 +528,7 @@ final class ChooserKeyboardFocusTests: XCTestCase {
         controller.present(
             link: IncomingLink(url: URL(string: "https://example.com/focus")!),
             destinations: DestinationCatalog(enabledBrowsers: browsers).destinations,
-            recentBrowserID: browsers.first?.id, onCreateRule: onCreateRule, completion: completion
+            recentBrowserID: browsers.first?.id, onRescan: onRescan, onCreateRule: onCreateRule, completion: completion
         )
         let panel = try XCTUnwrap(displayedPanel)
         let view = try XCTUnwrap(browserChooserView(in: panel.contentView))

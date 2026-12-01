@@ -28,6 +28,7 @@ final class URLTitleView: NSView {
     private static let buttonWidth: CGFloat = 22
     let copyButton = ChooserActionButton()
     let expandButton = ChooserActionButton()
+    var onCopyResult: ((Bool) -> Void)?
     private let fullURL: String
     private let language: AppLanguage
     private let pasteboard: any LinkCopyPasteboard
@@ -217,18 +218,22 @@ final class URLTitleView: NSView {
         }
     }
 
-    @objc private func copyFullURL() {
+    @objc private func copyFullURL() { _ = copyLink() }
+
+    func copyLink() -> Bool {
         copyFeedbackTimer?.invalidate()
         _ = pasteboard.clearContents()
-        guard pasteboard.setString(fullURL, forType: .string) else {
-            updateCopyFeedback(copied: false)
+        let didCopy = pasteboard.setString(fullURL, forType: .string)
+        updateCopyFeedback(copied: didCopy)
+        onCopyResult?(didCopy)
+        guard didCopy else {
             NSSound.beep()
-            return
+            return false
         }
-        updateCopyFeedback(copied: true)
         copyFeedbackTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: false) { [weak self] _ in
             MainActor.assumeIsolated { self?.updateCopyFeedback(copied: false) }
         }
+        return true
     }
 
     private func updateCopyFeedback(copied: Bool) {

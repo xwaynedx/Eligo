@@ -7,6 +7,60 @@ import XCTest
 
 @MainActor
 final class BrowserSettingsIntegrationTests: XCTestCase {
+    func testMenuRecallsTheFrontmostNestedPasteSheetAndPreservesItsDraft() async throws {
+        let app = NSApplication.shared
+        try XCTSkipUnless(app.isRunning && app.activationPolicy() != .prohibited, "需要可前置的 AppKit 事件循环")
+        let fixture = try BrowserSettingsFixture()
+        defer { fixture.cleanup() }
+        let settings = SettingsWindowController(
+            browserRepository: fixture.repository, routingPreferencesStore: fixture.routing, appLanguageStore: fixture.language,
+            launchAtLoginController: LaunchAtLoginController(service: fixture.launchService),
+            defaultBrowserController: DefaultBrowserController(manager: fixture.defaultHandlers, bundleIdentifier: "test.eligo"),
+            applicationPresentationController: ApplicationPresentationController()
+        )
+        let window = try XCTUnwrap(settings.window)
+        settings.show()
+        defer { window.close() }
+        let scope = try XCTUnwrap(settings.scopePresentation.begin(
+            store: fixture.routing, editor: fixture.routingSettingsEditor, browserRepository: fixture.repository))
+        scope.session.setMode(.onlyThese)
+        try await waitForSettingsUI { window.attachedSheet != nil }
+        let scopeSheet = try XCTUnwrap(window.attachedSheet)
+        let pasteID = try XCTUnwrap(scope.session.beginPaste())
+        scope.session.editPasteText(pasteID: pasteID, text: "draft.example")
+        try await waitForSettingsUI { scopeSheet.attachedSheet != nil }
+        let pasteSheet = try XCTUnwrap(scopeSheet.attachedSheet)
+
+        let router = URLRouter()
+        let target = OpenDestination(browser: try XCTUnwrap(fixture.repository.enabledBrowsers.first), mode: .normal)
+        router.setHandler { request in
+            request.enter(.awaitingUser(settings.pendingRuleContext))
+            settings.requestRuleFromChooser(host: "pending.example", destination: target) { _ in request.finish() }
+        }
+        let controller = MenuBarController(onOpenSettings: {}, onRescanBrowsers: {}, onHelpSetDefaultBrowser: {},
+            onOpenAbout: {}, onShowWelcomeGuide: {}, routingPreferencesStore: fixture.routing, appLanguageStore: fixture.language,
+            router: router, activator: ImmediateTestActivator(), onQuit: {})
+        router.route(IncomingLink(url: URL(string: "https://pending.example/")!))
+        router.route(IncomingLink(url: URL(string: "https://second.example/")!))
+        let menu = controller.menu
+        let recallTitle = "Return to Pending Link"
+        try await waitForSettingsUI { app.isActive && pasteSheet.isKeyWindow }
+        controller.menuNeedsUpdate(menu)
+        XCTAssertNil(menu.item(withTitle: recallTitle))
+        window.orderOut(nil)
+        controller.menuNeedsUpdate(menu)
+        let recall = try XCTUnwrap(menu.item(withTitle: recallTitle))
+        menu.performActionForItem(at: menu.index(of: recall))
+        try await waitForSettingsUI { window.isVisible && app.keyWindow === pasteSheet }
+        controller.menuNeedsUpdate(menu)
+        XCTAssertNil(menu.item(withTitle: recallTitle))
+        XCTAssertTrue(scopeSheet.attachedSheet === pasteSheet)
+        XCTAssertEqual(scope.session.pasteDraft?.id, pasteID)
+        XCTAssertEqual(scope.session.pasteDraft?.text, "draft.example")
+        XCTAssertEqual(router.pendingCount, 1)
+        router.setHandler(nil)
+    }
+
     func testQueuedLinksWaitForNativeEditorHandoffAndRecovery() async throws {
         let app = NSApplication.shared
         let enhancedUI = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
@@ -48,11 +102,15 @@ final class BrowserSettingsIntegrationTests: XCTestCase {
             let launcher = RecordingDestinationLauncher(results: [true, true])
             let coordinator = LinkRoutingCoordinator(
                 browserRepository: fixture.repository, destinationLauncher: launcher, chooser: chooser,
-                routingPreferencesStore: fixture.routing, appLanguageStore: fixture.language, onOpenSettings: {},
+                activator: ImmediateTestActivator(),
+                routingPreferencesStore: fixture.routing, appLanguageStore: fixture.language, editorContext: { settings.pendingRuleContext }, onOpenSettings: {},
                 onCreateRule: { settings.requestRuleFromChooser(host: $0, destination: $1, completion: $2) }
             )
             let router = URLRouter()
-            router.setHandler { coordinator.route($0, completion: $1) }
+            let menuController = MenuBarController(onOpenSettings: {}, onRescanBrowsers: {}, onHelpSetDefaultBrowser: {},
+                onOpenAbout: {}, onShowWelcomeGuide: {}, routingPreferencesStore: fixture.routing,
+                appLanguageStore: fixture.language, router: router, activator: ImmediateTestActivator(), onQuit: {})
+            router.setHandler { coordinator.route($0) }
             let a = IncomingLink(url: try XCTUnwrap(URL(string: "https://first.example/original?x=1#anchor")))
             let b = IncomingLink(url: try XCTUnwrap(URL(string: "https://second.example/next")))
 
@@ -78,6 +136,19 @@ final class BrowserSettingsIntegrationTests: XCTestCase {
             XCTAssertTrue(originalCancel.accessibilityPerformPress?() ?? false)
             try await waitForSettingsUI { window.attachedSheet != nil && window.attachedSheet !== originalSheet }
             let handoffSheet = try XCTUnwrap(window.attachedSheet)
+            guard case let .awaitingUser(context) = router.phase else { return XCTFail("Rule editor must own the pending link") }
+            XCTAssertEqual(context.surface, .ruleEditor)
+            let draft = rulesSession.state.presentation
+            window.orderOut(nil)
+            XCTAssertFalse(context.isInFront())
+            let menu = menuController.menu
+            menuController.menuNeedsUpdate(menu)
+            XCTAssertNil(menu.item(withTitle: "Stop Waiting for Browser Activation and Continue"))
+            let recall = try XCTUnwrap(menu.item(withTitle: "Return to Pending Link"))
+            menu.performActionForItem(at: menu.index(of: recall))
+            XCTAssertTrue(window.isVisible)
+            XCTAssertTrue(window.attachedSheet === handoffSheet)
+            XCTAssertEqual(rulesSession.state.presentation, draft)
             XCTAssertTrue(rulesSession.state.isEditingPendingLink)
             XCTAssertEqual(panels.count, 1)
 
