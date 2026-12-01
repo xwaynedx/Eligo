@@ -11,9 +11,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let activator = NSRunningApplicationActivator()
     private let browserLauncher = BrowserLauncher()
     private let applicationPresentationController = ApplicationPresentationController()
-    private lazy var chooserWindowController = ChooserWindowController(appLanguageStore: appLanguageStore, isStatusItemClick: { [weak self] in
-        self?.menuBarController?.isStatusItemClick($0) == true
-    })
+    private lazy var chooserWindowController: ChooserWindowController = {
+        ChooserWindowController(appLanguageStore: appLanguageStore, isStatusItemClick: { [weak self] in
+            self?.menuBarController?.isStatusItemClick($0) == true
+        })
+    }()
     private lazy var applicationMenuController = ApplicationMenuController(appLanguageStore: appLanguageStore)
     private let urlRouter: URLRouter
     private let replyToOpenOrPrint: (NSApplication, NSApplication.DelegateReply) -> Void
