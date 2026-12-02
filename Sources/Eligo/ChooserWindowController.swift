@@ -16,7 +16,7 @@ struct ChooserRecoveryAction {
 @MainActor
 final class ChooserWindowController: NSObject, NSWindowDelegate {
     private let appLanguageStore: AppLanguageStore
-    private let displayPanel: (NSPanel) -> Void
+    private let displayPanel: @MainActor (NSPanel) -> Void
     private let screenGeometry: () -> (visibleFrame: NSRect, mouseLocation: NSPoint)
     private let mouseEvents: ChooserMouseEvents
     private let isStatusItemClick: @MainActor (NSEvent) -> Bool
@@ -32,7 +32,7 @@ final class ChooserWindowController: NSObject, NSWindowDelegate {
 
     init(
         appLanguageStore: AppLanguageStore,
-        displayPanel: @escaping (NSPanel) -> Void = { panel in
+        displayPanel: @escaping @MainActor (NSPanel) -> Void = { panel in
             NSApp.activate(ignoringOtherApps: true)
             panel.makeKeyAndOrderFront(nil)
         },
