@@ -45,7 +45,7 @@ The script tests use temporary repositories and command stubs for installation, 
 ## Issues and pull requests
 
 - Bugs and feature requests go to [GitHub Issues](https://github.com/xwaynedx/Eligo/issues). For bugs, use the bug report template and include the Support Info it asks for.
-- Pull requests are welcome. Keep them focused; GitHub Actions runs the Linux static checks and workflow lint, plus the build and test commands above on macOS 15 with Xcode 16.4 and macOS 26 with Xcode 26.6. Each job has a 30-minute limit. New PR runs cancel older runs for that PR; main and manual runs remain independent. Toolchain, build, test, and static-check logs are retained as artifacts for 90 days; missing logs fail the upload step. Release acceptance logs are also archived by the maintainer.
+- Pull requests are welcome. Keep them focused; GitHub Actions runs the Linux static checks and workflow lint, plus the build and test commands above on Intel macOS 15 with Xcode 16.4 and Apple Silicon macOS 26 with Xcode 26.6. Each job has a 30-minute limit. New PR runs cancel older runs for that PR; main and manual runs remain independent. Toolchain, build, test, and static-check logs are retained as artifacts for 90 days; missing logs fail the upload step. Release acceptance logs are also archived by the maintainer.
 - Security issues are not public issues — see [SECURITY.md](SECURITY.md).
 
 ## Conventions
