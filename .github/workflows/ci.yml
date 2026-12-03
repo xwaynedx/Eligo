@@ -7,37 +7,101 @@ on:
     branches: [main]
   workflow_dispatch:
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    shell: bash
+
 jobs:
   linux-checks:
     runs-on: ubuntu-latest
+    timeout-minutes: 30
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Check GitHub Actions workflows
+        run: |
+          exec > >(tee "$RUNNER_TEMP/ci-actionlint.log") 2>&1
+          curl -fsSL https://github.com/rhysd/actionlint/releases/download/v1.7.12/actionlint_1.7.12_linux_amd64.tar.gz -o "$RUNNER_TEMP/actionlint.tar.gz"
+          printf '%s  %s\n' '8aca8db96f1b94770f1b0d72b6dddcb1ebb8123cb3712530b08cc387b349a3d8' "$RUNNER_TEMP/actionlint.tar.gz" | sha256sum --check --strict
+          tar -xzf "$RUNNER_TEMP/actionlint.tar.gz" -C "$RUNNER_TEMP" actionlint
+          "$RUNNER_TEMP/actionlint" -version
+          "$RUNNER_TEMP/actionlint" -color
 
       - name: Check script syntax and resource formats
-        run: python3 script/check-portable.py
+        run: python3 script/check-portable.py 2>&1 | tee "$RUNNER_TEMP/ci-portable-checks.log"
+
+      - name: Preserve static check logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ci-linux-checks-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ci-*.log
+          retention-days: 90
+          if-no-files-found: error
 
   build-and-test:
+    name: build-and-test (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
-        os: [macos-15, macos-26]
-    runs-on: ${{ matrix.os }}
+        include:
+          - os: macos-15
+            runner: macos-15-intel
+            xcode: '16.4'
+          - os: macos-26
+            runner: macos-26
+            xcode: '26.6'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 30
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_${{ matrix.xcode }}.app/Contents/Developer
     steps:
       - name: Checkout
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
 
-      - name: Report Swift version
-        run: swift --version
+      - name: Report toolchain
+        run: |
+          xcodebuild -version 2>&1 | tee "$RUNNER_TEMP/ci-toolchain.log"
+          swift --version 2>&1 | tee -a "$RUNNER_TEMP/ci-toolchain.log"
 
       - name: Build
-        run: swift build
+        run: swift build 2>&1 | tee "$RUNNER_TEMP/ci-debug-build.log"
+
+      - name: Build Universal Release
+        run: swift build -c release --arch arm64 --arch x86_64 2>&1 | tee "$RUNNER_TEMP/ci-release-build.log"
 
       - name: Test
-        run: swift test
+        run: swift test 2>&1 | tee "$RUNNER_TEMP/ci-swift-tests.log"
+
+      - name: Test foreground AppKit interactions
+        run: |
+          exec > >(tee "$RUNNER_TEMP/ci-appkit-tests.log") 2>&1
+          test_bin_path=$(swift build --show-bin-path)
+          python3 script/test-appkit.py "$test_bin_path/EligoPackageTests.xctest"
 
       - name: Test local build and installation scripts
-        run: python3 script/test-build-and-run.py
+        run: python3 script/test-build-and-run.py 2>&1 | tee "$RUNNER_TEMP/ci-build-script-tests.log"
 
       - name: Build and smoke-test routing recovery CLI
-        run: bash script/test-routing-recovery.sh
+        run: bash script/test-routing-recovery.sh 2>&1 | tee "$RUNNER_TEMP/ci-recovery-tests.log"
+
+      - name: Preserve build and test logs
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ci-${{ matrix.os }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/ci-*.log
+          retention-days: 90
+          if-no-files-found: error

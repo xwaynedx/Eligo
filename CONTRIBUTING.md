@@ -13,7 +13,10 @@ Thanks for your interest in contributing. This page covers the environment, the 
 ```sh
 swift build
 swift test
+test_bin_path=$(swift build --show-bin-path) && python3 script/test-appkit.py "$test_bin_path/EligoPackageTests.xctest"
 python3 script/test-build-and-run.py
+bash script/test-routing-recovery.sh
+swift build -c release --arch arm64 --arch x86_64
 ```
 
 On Linux or macOS, run `python3 script/check-portable.py` to check Bash/Python
@@ -21,6 +24,13 @@ syntax and resource plist/JSON formats. It needs Bash and Python 3, uses only th
 Python standard library, and does not execute the app or build scripts. These
 static checks are configured as a separate Linux CI job; they do not
 replace the macOS build and behavioral tests above.
+
+The AppKit test command requires Xcode and an active desktop session. It runs the
+two foreground tests skipped by the command-line XCTest host, each in a fresh
+accessory application process using the same test bundle and assertions. A skipped
+hosted test fails this command; the temporary app is unregistered after use.
+Before changing workflows, run `actionlint .github/workflows/ci.yml` (CI uses
+[actionlint 1.7.12](https://github.com/rhysd/actionlint/releases/tag/v1.7.12)).
 
 To run the app locally:
 
@@ -35,7 +45,7 @@ The script tests use temporary repositories and command stubs for installation, 
 ## Issues and pull requests
 
 - Bugs and feature requests go to [GitHub Issues](https://github.com/xwaynedx/Eligo/issues). For bugs, use the bug report template and include the Support Info it asks for.
-- Pull requests are welcome. Keep them focused; GitHub Actions is configured to run the Linux static checks alongside `swift build`, `swift test`, `python3 script/test-build-and-run.py`, and `bash script/test-routing-recovery.sh` on both macOS 15 and macOS 26.
+- Pull requests are welcome. Keep them focused; GitHub Actions runs the Linux static checks and workflow lint, plus the build and test commands above on Intel macOS 15 with Xcode 16.4 and Apple Silicon macOS 26 with Xcode 26.6. Each job has a 30-minute limit. New PR runs cancel older runs for that PR; main and manual runs remain independent. Toolchain, build, test, and static-check logs are retained as artifacts for 90 days; missing logs fail the upload step. Release acceptance logs are also archived by the maintainer.
 - Security issues are not public issues — see [SECURITY.md](SECURITY.md).
 
 ## Conventions
