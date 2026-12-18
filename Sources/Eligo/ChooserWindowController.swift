@@ -22,13 +22,23 @@ final class ChooserWindowController: NSObject, NSWindowDelegate {
     private let isStatusItemClick: @MainActor (NSEvent) -> Bool
     private let now: () -> TimeInterval
     private let pasteboard: any LinkCopyPasteboard
+    private let onDeferLink: @MainActor (IncomingLink) -> Void
     private var clickMonitor: ChooserClickMonitor?
     private var panel: ChooserPanel?
     private var currentChooserView: ChooserView?
     private weak var currentRecoveryView: ChooserRecoveryView?
     private var selectionCompletion: ((OpenDestination?) -> Void)?
     private var recoveryCancelHandler: (@MainActor @Sendable () -> Void)?
+    private var currentLink: IncomingLink?
     private var isCompleting = false
+
+    private enum PresentationEnd {
+        case explicit
+        case replacement
+        case outsideClick
+
+        var defersLink: Bool { self == .outsideClick }
+    }
 
     init(
         appLanguageStore: AppLanguageStore,
@@ -47,7 +57,8 @@ final class ChooserWindowController: NSObject, NSWindowDelegate {
         mouseEvents: ChooserMouseEvents = ChooserMouseEvents(),
         isStatusItemClick: @escaping @MainActor (NSEvent) -> Bool = { _ in false },
         now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
-        pasteboard: any LinkCopyPasteboard = NSPasteboard.general
+        pasteboard: any LinkCopyPasteboard = NSPasteboard.general,
+        onDeferLink: @escaping @MainActor (IncomingLink) -> Void = { _ in }
     ) {
         self.appLanguageStore = appLanguageStore
         self.displayPanel = displayPanel
@@ -56,6 +67,7 @@ final class ChooserWindowController: NSObject, NSWindowDelegate {
         self.isStatusItemClick = isStatusItemClick
         self.now = now
         self.pasteboard = pasteboard
+        self.onDeferLink = onDeferLink
         super.init()
     }
 
@@ -74,6 +86,7 @@ final class ChooserWindowController: NSObject, NSWindowDelegate {
         destinations: [OpenDestination],
         recentBrowserID: Browser.ID?,
         routingHint: ChooserRoutingHint? = nil,
+        showsMayHaveBeenOpenedWarning: Bool = false,
         onRescan: (() -> Void)? = nil,
         onCreateRule: ((String, OpenDestination) -> Void)? = nil,
         completion: @escaping (OpenDestination?) -> Void
@@ -81,11 +94,13 @@ final class ChooserWindowController: NSObject, NSWindowDelegate {
         cancelCurrentPresentation()
         selectionCompletion = completion
         recoveryCancelHandler = nil
+        currentLink = link
         let chooserView = ChooserView(
             link: link,
             destinations: destinations,
             recentBrowserID: recentBrowserID,
             routingHint: routingHint,
+            showsMayHaveBeenOpenedWarning: showsMayHaveBeenOpenedWarning,
             language: appLanguageStore.language,
             pasteboard: pasteboard
         )
@@ -137,6 +152,7 @@ final class ChooserWindowController: NSObject, NSWindowDelegate {
     ) {
         cancelCurrentPresentation()
         recoveryCancelHandler = onCancel
+        currentLink = link
         let view = ChooserRecoveryView(link: link, message: message, language: appLanguageStore.language, pasteboard: pasteboard)
         let panel = ChooserPanel(contentRect: .zero)
         panel.autorecalculatesKeyViewLoop = false
@@ -173,25 +189,24 @@ final class ChooserWindowController: NSObject, NSWindowDelegate {
         AppLog.chooser.info("Pending link retained after passive focus loss")
     }
 
-    private func cancelCurrentPresentation() {
+    private func cancelCurrentPresentation(_ cause: PresentationEnd = .replacement) {
         if selectionCompletion != nil {
-            finish(with: nil)
+            finish(with: nil, cause: cause)
         } else if let recoveryCancelHandler {
-            finishRecovery(executing: recoveryCancelHandler)
+            finishRecovery(executing: recoveryCancelHandler, cause: cause)
         }
     }
 
-    private func finish(with destination: OpenDestination?) {
+    private func finish(with destination: OpenDestination?, cause: PresentationEnd = .explicit) {
         guard !isCompleting else { return }
         isCompleting = true
-        tearDownPanel()
-
         let completion = selectionCompletion
-        selectionCompletion = nil
-        recoveryCancelHandler = nil
+        endPresentationState(cause: cause)
 
         if let destination {
             AppLog.chooser.info("Chooser selected destination: \(destination.browser.name, privacy: .public)")
+        } else if cause.defersLink {
+            AppLog.chooser.info("Chooser deferred")
         } else {
             AppLog.chooser.info("Chooser cancelled")
         }
@@ -200,19 +215,32 @@ final class ChooserWindowController: NSObject, NSWindowDelegate {
         completion?(destination)
     }
 
-    private func finishRecovery(executing action: @MainActor @Sendable () -> Void) {
+    private func finishRecovery(executing action: @MainActor @Sendable () -> Void, cause: PresentationEnd = .explicit) {
         guard !isCompleting else { return }
         isCompleting = true
-        tearDownPanel()
-
-        selectionCompletion = nil
-        recoveryCancelHandler = nil
+        endPresentationState(cause: cause)
 
         isCompleting = false
         action()
     }
 
-    private func tearDownPanel() {
+    private func endPresentationState(cause: PresentationEnd) {
+        let deferredLink = cause.defersLink ? currentLink : nil
+        let closingPanel = tearDownPanel(orderingOut: !cause.defersLink)
+
+        selectionCompletion = nil
+        recoveryCancelHandler = nil
+
+        if let closingPanel, cause.defersLink {
+            fadeOutAndOrderOut(closingPanel)
+        }
+        if let deferredLink {
+            onDeferLink(deferredLink)
+        }
+    }
+
+    @discardableResult
+    private func tearDownPanel(orderingOut: Bool = true) -> ChooserPanel? {
         clickMonitor = nil
         if let chooserView = currentChooserView {
             chooserView.closeURLPreview()
@@ -226,9 +254,26 @@ final class ChooserWindowController: NSObject, NSWindowDelegate {
         currentRecoveryView = nil
         panel?.keyHandler = nil
         panel?.flagsChangedHandler = nil
-        panel?.orderOut(nil)
-        panel?.delegate = nil
+        let closingPanel = panel
+        if orderingOut {
+            closingPanel?.orderOut(nil)
+        }
+        closingPanel?.delegate = nil
         panel = nil
+        currentLink = nil
+        return closingPanel
+    }
+
+    private func fadeOutAndOrderOut(_ panel: NSPanel) {
+        panel.ignoresMouseEvents = true
+        NSAnimationContext.runAnimationGroup({ context in
+            context.duration = 0.12
+            panel.animator().alphaValue = 0
+        }, completionHandler: {
+            MainActor.assumeIsolated {
+                panel.orderOut(nil)
+            }
+        })
     }
 
     private func show(_ panel: ChooserPanel, contentView: NSView, size: NSSize) {
@@ -255,7 +300,7 @@ final class ChooserWindowController: NSObject, NSWindowDelegate {
 
         clickMonitor = ChooserClickMonitor(panel: panel, events: mouseEvents, startedAt: now(), isStatusItemClick: isStatusItemClick) { [weak self, weak panel] in
             guard let self, let panel, self.panel === panel else { return }
-            self.cancelCurrentPresentation()
+            self.cancelCurrentPresentation(.outsideClick)
         }
         displayPanel(panel)
         panel.makeFirstResponder(contentView)

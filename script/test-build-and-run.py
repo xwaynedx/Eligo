@@ -17,6 +17,8 @@ import unittest
 
 
 ROOT = Path(__file__).resolve().parent.parent
+TEST_VERSION = '8.7.6'
+UNIVERSAL_ARCHS = ('arm64', 'x86_64')
 STUB = r'''#!/usr/bin/python3
 import json
 from pathlib import Path
@@ -61,6 +63,18 @@ if name == 'swift' and '--show-bin-path' in args:
     print(work / 'build-bin')
 elif name == 'codesign' and '--verify' in args:
     fixture_path(args[-1]).joinpath('.test-signature.plist').read_bytes()
+elif name == 'codesign' and '-d' in args and '--entitlements' in args:
+    signature = fixture_path(args[-1]).joinpath('.test-signature.plist').read_bytes()
+    sys.stdout.buffer.write(plistlib.dumps(plistlib.loads(signature)))
+elif name == 'lipo':
+    if args[:1] != ['-archs'] or len(args) != 2:
+        raise RuntimeError('Unexpected lipo arguments: ' + repr(args))
+    fixture_path(args[-1])
+    sys.exit(subprocess.call(['/usr/bin/lipo', *args]))
+elif name in ('xcrun', 'spctl'):
+    for arg in args:
+        if arg.startswith('/'):
+            fixture_path(arg)
 elif name == 'rm':
     for arg in args:
         if arg.startswith('-'):
@@ -105,7 +119,8 @@ class BuildScriptTests(unittest.TestCase):
         self.stub.write_text(STUB)
         self.stub.chmod(0o755)
         for name in ('swift', 'codesign', 'rm', 'ditto', 'pkill', 'pgrep',
-                     'lldb', 'open', 'lsregister', 'sleep', 'log', 'generate-icon'):
+                     'lldb', 'open', 'lsregister', 'sleep', 'log', 'generate-icon',
+                     'lipo', 'xcrun', 'spctl'):
             self.bin.joinpath(name).symlink_to(self.stub)
         self.repo.joinpath('script').mkdir(parents=True)
         self.repo.joinpath('Resources').mkdir()
@@ -114,9 +129,10 @@ class BuildScriptTests(unittest.TestCase):
         self.work.joinpath('tmp').mkdir()
         self.applications = self.work / 'Applications'
         self.applications.mkdir()
-        for relative in ('script/app-metadata.env', 'VERSION',
+        for relative in ('script/app-metadata.env',
                          'Resources/Info.plist', 'Resources/Eligo.entitlements'):
             shutil.copy2(ROOT / relative, self.repo / relative)
+        self.repo.joinpath('VERSION').write_text(TEST_VERSION + '\n')
         for script in ('build_and_run.sh', 'release.sh'):
             source = ROOT.joinpath('script', script).read_text()
             for absolute, name in (
@@ -124,6 +140,9 @@ class BuildScriptTests(unittest.TestCase):
                 ('/usr/bin/ditto', 'ditto'),
                 ('/usr/bin/open', 'open'),
                 ('/usr/bin/log', 'log'),
+                ('/usr/bin/lipo', 'lipo'),
+                ('/usr/bin/xcrun', 'xcrun'),
+                ('/usr/sbin/spctl', 'spctl'),
                 ('/System/Library/Frameworks/CoreServices.framework/Frameworks/'
                  'LaunchServices.framework/Support/lsregister', 'lsregister'),
             ):
@@ -147,14 +166,21 @@ class BuildScriptTests(unittest.TestCase):
     def app(self):
         return self.repo / 'dist/Eligo.app'
 
-    def run_script(self, mode='run', install_dir=None, script='build_and_run.sh', relative_entry=False, **env):
+    @property
+    def release_dir(self):
+        return self.repo / 'dist/release'
+
+    def run_script(self, argument='run', install_dir=None, script='build_and_run.sh', relative_entry=False, **env):
         self.work.joinpath('commands.jsonl').unlink(missing_ok=True)
         environment = {**self.env, **env}
         if install_dir is not None:
             environment['INSTALL_DIR'] = str(install_dir)
         entry = str(Path('script') / script) if relative_entry else str(self.repo / 'script' / script)
+        command = ['/bin/bash', entry]
+        if argument is not None:
+            command.append(argument)
         return subprocess.run(
-            ['/bin/bash', entry, mode],
+            command,
             cwd=self.repo, env=environment, capture_output=True, text=True,
         )
 
@@ -165,6 +191,15 @@ class BuildScriptTests(unittest.TestCase):
 
     def assert_success(self, result):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def compile_executable(self, *archs):
+        source = self.work / 'fixture-main.c'
+        source.write_text('int main(void) { return 0; }\n')
+        binary = self.work / 'build-bin/Eligo'
+        command = ['/usr/bin/clang', str(source), '-o', str(binary)]
+        for arch in archs:
+            command += ['-arch', arch]
+        self.assert_success(subprocess.run(command, capture_output=True, text=True))
 
     def assert_debug_entitlements_cleaned(self):
         self.assertEqual(list(self.work.joinpath('tmp').glob('eligo-debug-entitlements.*')), [])
@@ -418,13 +453,167 @@ class BuildScriptTests(unittest.TestCase):
         self.assert_debug_entitlements_cleaned()
         self.assertEqual(self.events('open'), [])
 
+    def test_release_uses_fixed_universal_names_and_preserves_version_text(self):
+        self.repo.joinpath('VERSION').write_text('0.3\n')
+        self.compile_executable(*UNIVERSAL_ARCHS)
+        result = self.run_script('--adhoc', script='release.sh', BUILD_NUMBER='47')
+        self.assert_success(result)
+        zip_path = self.release_dir / 'Eligo-0.3-macos-universal.zip'
+        checksum_path = self.release_dir / 'Eligo-0.3-macos-universal.zip.sha256'
+        self.assertTrue(zip_path.exists())
+        self.assertTrue(checksum_path.exists())
+        self.assertFalse((self.release_dir / 'Eligo-0.3-47.zip').exists())
+        info = plistlib.loads(self.release_dir.joinpath('Eligo.app/Contents/Info.plist').read_bytes())
+        self.assertEqual(info['CFBundleShortVersionString'], '0.3')
+        self.assertEqual(info['CFBundleVersion'], '47')
+        checksum_fields = checksum_path.read_text().split()
+        self.assertEqual(len(checksum_fields), 2)
+        self.assertEqual(checksum_fields[1], zip_path.name)
+        self.assertNotIn(str(self.release_dir), checksum_path.read_text())
+        verification = subprocess.run(['/usr/bin/shasum', '-a', '256', '-c', checksum_path.name],
+                                      cwd=self.release_dir, capture_output=True, text=True)
+        self.assert_success(verification)
+
+    def test_release_signing_uses_hardened_runtime_and_canonical_entitlements(self):
+        self.compile_executable(*UNIVERSAL_ARCHS)
+        result = self.run_script('--adhoc', script='release.sh')
+        self.assert_success(result)
+        signing = next(event for event in self.events('codesign') if '--sign' in event['args'])
+        options = signing['args'].index('--options')
+        self.assertEqual(signing['args'][options + 1], 'runtime')
+        self.assertEqual(signing['args'][signing['args'].index('--entitlements') + 1],
+                         str(self.repo / 'Resources/Eligo.entitlements'))
+        self.assertNotIn('com.apple.security.get-task-allow', signing['entitlements'])
+
+    def test_release_fails_if_signature_contains_get_task_allow(self):
+        canonical = self.repo / 'Resources/Eligo.entitlements'
+        entitlements = plistlib.loads(canonical.read_bytes())
+        entitlements['com.apple.security.get-task-allow'] = True
+        canonical.write_bytes(plistlib.dumps(entitlements))
+        self.compile_executable(*UNIVERSAL_ARCHS)
+        result = self.run_script('--adhoc', script='release.sh')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('get-task-allow', result.stderr)
+        self.assertEqual(list(self.release_dir.glob('*.zip')), [])
+
+    def test_developer_id_notarized_release_path_is_preserved(self):
+        identity = 'Developer ID Application: Example Owner (TEAMID)'
+        self.compile_executable(*UNIVERSAL_ARCHS)
+        result = self.run_script('--notarize', script='release.sh',
+                                 SIGNING_IDENTITY=identity, NOTARY_PROFILE='release-profile')
+        self.assert_success(result)
+        app = self.release_dir / 'Eligo.app'
+        zip_path = self.release_dir / f'Eligo-{TEST_VERSION}-macos-universal.zip'
+        signing = next(event for event in self.events('codesign') if '--sign' in event['args'])
+        self.assertEqual(signing['args'][signing['args'].index('--sign') + 1], identity)
+        self.assertIn('--timestamp', signing['args'])
+        self.assertEqual([event['args'] for event in self.events('xcrun')], [
+            ['notarytool', 'submit', str(zip_path), '--keychain-profile', 'release-profile', '--wait'],
+            ['stapler', 'staple', str(app)],
+            ['stapler', 'validate', str(app)],
+        ])
+        self.assertEqual(self.events('spctl')[-1]['args'],
+                         ['--assess', '--type', 'execute', '--verbose=2', str(app)])
+        self.assertEqual(len(self.events('ditto')), 2)
+        self.assertTrue(zip_path.exists())
+        self.assertTrue(Path(str(zip_path) + '.sha256').exists())
+
+    def test_signed_unnotarized_note_distinguishes_adhoc_flow_from_future_notarization(self):
+        identity = 'Developer ID Application: Example Owner (TEAMID)'
+        self.compile_executable(*UNIVERSAL_ARCHS)
+        result = self.run_script(None, script='release.sh', SIGNING_IDENTITY=identity)
+        self.assert_success(result)
+        lower = result.stdout.lower()
+        self.assertIn('current public release flow uses --adhoc', lower)
+        self.assertIn('developer id upgrade path requires --notarize and notary_profile', lower)
+        self.assertNotIn('before public distribution', lower)
+
+    def test_adhoc_text_describes_unnotarized_package_requiring_manual_approval(self):
+        usage = self.run_script('--help', script='release.sh')
+        self.assert_success(usage)
+        missing_identity = self.run_script(None, script='release.sh')
+        self.assertEqual(missing_identity.returncode, 2)
+        self.assertIn('developer id build', missing_identity.stderr.lower())
+        self.assertNotIn('distributable build', missing_identity.stderr.lower())
+        self.compile_executable(*UNIVERSAL_ARCHS)
+        completed = self.run_script('--adhoc', script='release.sh')
+        self.assert_success(completed)
+        for label, output in (
+            ('usage', usage.stdout),
+            ('missing identity error', missing_identity.stderr),
+            ('completion note', completed.stdout),
+        ):
+            with self.subTest(label=label):
+                lower = output.lower()
+                self.assertIn('ad-hoc', lower)
+                self.assertTrue('unnotarized' in lower or 'not notarized' in lower)
+                self.assertIn('manually allow', lower)
+                self.assertNotIn('local verification', lower)
+                self.assertNotIn('local validation', lower)
+
+    def test_release_checks_executable_architectures(self):
+        self.compile_executable(*UNIVERSAL_ARCHS)
+        result = self.run_script('--adhoc', script='release.sh')
+        self.assert_success(result)
+        lipo = self.events('lipo')
+        self.assertEqual(len(lipo), 1)
+        self.assertEqual(lipo[0]['args'], ['-archs', str(self.release_dir / 'Eligo.app/Contents/MacOS/Eligo')])
+
+    def test_release_fails_when_executable_lacks_a_requested_architecture(self):
+        self.compile_executable('arm64')
+        result = self.run_script('--adhoc', script='release.sh')
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('missing required architecture: x86_64', result.stderr)
+        self.assertEqual(len(self.events('lipo')), 1)
+        self.assertEqual(self.events('codesign'), [])
+        self.assertEqual(list(self.release_dir.glob('*.zip')), [])
+
+    def test_unsupported_archs_are_rejected_before_side_effects(self):
+        for archs, rejected in (
+            ('arm64 ../x86_64', '../x86_64'),
+            ('ppc', 'ppc'),
+        ):
+            with self.subTest(archs=archs):
+                result = self.run_script('--adhoc', script='release.sh', ARCHS=archs)
+                self.assertEqual(result.returncode, 2)
+                self.assertIn('Unsupported architecture in ARCHS: ' + rejected, result.stderr)
+                self.assertEqual(self.events(), [])
+                self.assertFalse(self.release_dir.exists())
+
+    def test_blank_archs_is_rejected_before_side_effects(self):
+        result = self.run_script('--adhoc', script='release.sh', ARCHS=' ')
+        self.assertEqual(result.returncode, 2)
+        self.assertIn('at least one architecture', result.stderr)
+        self.assertEqual(self.events(), [])
+        self.assertFalse(self.release_dir.exists())
+
+    def test_reversed_arch_order_still_uses_universal_name(self):
+        self.compile_executable(*UNIVERSAL_ARCHS)
+        result = self.run_script('--adhoc', script='release.sh', ARCHS='x86_64 arm64')
+        self.assert_success(result)
+        self.assertTrue((self.release_dir / f'Eligo-{TEST_VERSION}-macos-universal.zip').exists())
+        self.assertTrue((self.release_dir / f'Eligo-{TEST_VERSION}-macos-universal.zip.sha256').exists())
+
+    def test_duplicate_archs_are_deduplicated_for_build_and_name(self):
+        self.compile_executable('arm64')
+        result = self.run_script('--adhoc', script='release.sh', ARCHS='arm64 arm64')
+        self.assert_success(result)
+        for event in self.events('swift'):
+            self.assertEqual(event['args'].count('--arch'), 1)
+        self.assertTrue((self.release_dir / f'Eligo-{TEST_VERSION}-macos-arm64.zip').exists())
+        self.assertEqual(list(self.release_dir.glob('*universal*')), [])
+
+    def test_single_arch_release_name_does_not_claim_universal(self):
+        self.compile_executable('arm64')
+        result = self.run_script('--adhoc', script='release.sh', ARCHS='arm64')
+        self.assert_success(result)
+        self.assertTrue((self.release_dir / f'Eligo-{TEST_VERSION}-macos-arm64.zip').exists())
+        self.assertTrue((self.release_dir / f'Eligo-{TEST_VERSION}-macos-arm64.zip.sha256').exists())
+        self.assertEqual(list(self.release_dir.glob('*universal*')), [])
+
     def test_native_signatures_keep_debug_permission_out_of_run_verify_and_release(self):
         # Sign a disposable Mach-O executable; it is never executed or installed.
-        binary = self.work / 'build-bin/Eligo'
-        compiled = subprocess.run(['/usr/bin/clang', '-x', 'c', '-', '-o', str(binary)],
-                                  input='int main(void) { return 0; }\n',
-                                  capture_output=True, text=True)
-        self.assert_success(compiled)
+        self.compile_executable(*UNIVERSAL_ARCHS)
         canonical = self.repo.joinpath('Resources/Eligo.entitlements').read_bytes()
         for mode, script, bundle in (
             ('--debug', 'build_and_run.sh', self.applications / 'Eligo.app'),

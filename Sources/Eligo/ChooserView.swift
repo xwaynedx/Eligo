@@ -30,8 +30,11 @@ final class ChooserView: NSVisualEffectView {
     private let ruleHost: String?
     private let routingHint: ChooserRoutingHint?
     private let linkSource: LinkSource?
+    private let showsMayHaveBeenOpenedWarning: Bool
     private var selection: ChooserSelection
     private var titleView: URLTitleView?
+    private weak var mayHaveBeenOpenedWarning: NSTextField?
+    private var mayHaveBeenOpenedWarningHeight: NSLayoutConstraint?
     private var rescanButton: ChooserActionButton?
     private let ruleButton = ChooserActionButton()
     private let rowsScrollView = NSScrollView()
@@ -46,6 +49,7 @@ final class ChooserView: NSVisualEffectView {
         destinations: [OpenDestination],
         recentBrowserID: Browser.ID?,
         routingHint: ChooserRoutingHint? = nil,
+        showsMayHaveBeenOpenedWarning: Bool = false,
         language: AppLanguage = .english,
         pasteboard: any LinkCopyPasteboard = NSPasteboard.general
     ) {
@@ -57,17 +61,21 @@ final class ChooserView: NSVisualEffectView {
         self.ruleHost = link.url.isFileURL ? nil : DomainMatcher.normalizedHost(from: link.url)
         self.routingHint = routingHint
         self.linkSource = link.source
+        self.showsMayHaveBeenOpenedWarning = showsMayHaveBeenOpenedWarning && link.mayHaveBeenOpened
         let selection = ChooserSelection(destinations: destinations, recentBrowserID: recentBrowserID)
         self.selection = selection
 
         let rowHeight: CGFloat = 40
         self.rowsHeight = CGFloat(selection.rows.count) * rowHeight + CGFloat(max(0, selection.rows.count - 1))
+        let width = Self.preferredWidth(browsers: selection.rows.map(\.browser))
         let addedSourceHeight: CGFloat = link.source == nil ? 0 : Self.sourceAreaHeight
+        let addedWarningHeight: CGFloat = self.showsMayHaveBeenOpenedWarning
+            ? Self.mayHaveBeenOpenedAreaHeight(width: width - 30, language: language) : 0
         let addedRuleHeight: CGFloat = ruleHost == nil ? 0 : 34
-        let height = CGFloat(48) + addedSourceHeight + rowsHeight + 10 + addedRuleHeight
+        let height = CGFloat(48) + addedSourceHeight + addedWarningHeight + rowsHeight + 10 + addedRuleHeight
         self.preferredSize = NSSize(
-            width: Self.preferredWidth(browsers: selection.rows.map(\.browser)),
-            height: max(112 + addedSourceHeight + addedRuleHeight, height)
+            width: width,
+            height: max(112 + addedSourceHeight + addedWarningHeight + addedRuleHeight, height)
         )
 
         super.init(frame: NSRect(origin: .zero, size: preferredSize))
@@ -95,6 +103,7 @@ final class ChooserView: NSVisualEffectView {
     }
 
     override func layout() {
+        fitMayHaveBeenOpenedWarning(toWidth: bounds.width)
         super.layout()
         rowsDocumentView.setFrameSize(NSSize(
             width: rowsScrollView.contentSize.width,
@@ -105,6 +114,16 @@ final class ChooserView: NSVisualEffectView {
             rowToReveal = nil
             row.scrollToVisible(row.bounds)
         }
+    }
+
+    private func fitMayHaveBeenOpenedWarning(toWidth width: CGFloat) {
+        guard showsMayHaveBeenOpenedWarning, let warning = mayHaveBeenOpenedWarning,
+              let heightConstraint = mayHaveBeenOpenedWarningHeight else { return }
+        let warningWidth = max(1, width - 30)
+        let height = Self.mayHaveBeenOpenedAreaHeight(width: warningWidth, language: language) - 4
+        guard abs(warning.preferredMaxLayoutWidth - warningWidth) > 0.5 || abs(heightConstraint.constant - height) > 0.5 else { return }
+        warning.preferredMaxLayoutWidth = warningWidth
+        heightConstraint.constant = height
     }
 
     private func row(containing responder: NSResponder?) -> BrowserRowView? {
@@ -248,6 +267,28 @@ final class ChooserView: NSVisualEffectView {
             ])
 
             previousBottom = sourceView.bottomAnchor
+        }
+        if showsMayHaveBeenOpenedWarning {
+            let warning = NSTextField(wrappingLabelWithString: AppLanguageStore.localizedText(
+                "This link may already have been opened; choosing a browser will request it again.", for: language
+            ))
+            warning.font = .systemFont(ofSize: 11)
+            warning.textColor = .systemOrange
+            warning.preferredMaxLayoutWidth = preferredSize.width - 30
+            warning.setAccessibilityIdentifier("chooser.mayHaveBeenOpened")
+            warning.translatesAutoresizingMaskIntoConstraints = false
+            addSubview(warning)
+            mayHaveBeenOpenedWarning = warning
+            let warningHeight = Self.mayHaveBeenOpenedAreaHeight(width: preferredSize.width - 30, language: language)
+            let warningHeightConstraint = warning.heightAnchor.constraint(equalToConstant: warningHeight - 4)
+            mayHaveBeenOpenedWarningHeight = warningHeightConstraint
+            NSLayoutConstraint.activate([
+                warning.topAnchor.constraint(equalTo: previousBottom, constant: 4),
+                warning.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 15),
+                warning.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -15),
+                warningHeightConstraint
+            ])
+            previousBottom = warning.bottomAnchor
         }
 
         rowsScrollView.translatesAutoresizingMaskIntoConstraints = false
@@ -940,6 +981,15 @@ private extension ChooserView {
     /// LinkSourceView's shared constants so the two cannot silently drift apart.
     static let titleToSourceSpacing: CGFloat = 2
     static let sourceAreaHeight: CGFloat = titleToSourceSpacing + LinkSourceView.lineHeight
+
+    static func mayHaveBeenOpenedAreaHeight(width: CGFloat, language: AppLanguage) -> CGFloat {
+        let label = NSTextField(wrappingLabelWithString: AppLanguageStore.localizedText(
+            "This link may already have been opened; choosing a browser will request it again.", for: language
+        ))
+        label.font = .systemFont(ofSize: 11)
+        label.preferredMaxLayoutWidth = width
+        return ceil(label.fittingSize.height) + 4
+    }
 
     /// The browser list sets the chooser's fixed width. The full URL wraps in a separate preview panel.
     static func preferredWidth(browsers: [Browser]) -> CGFloat {

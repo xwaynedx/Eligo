@@ -1,0 +1,229 @@
+import AppKit
+import XCTest
+@testable import Eligo
+
+@MainActor
+final class MenuBarDeferredLinkTests: XCTestCase {
+    private func makeController(router: URLRouter, language: AppLanguageStore? = nil) -> MenuBarController {
+        MenuBarController(
+            onOpenSettings: {}, onRescanBrowsers: {}, onHelpSetDefaultBrowser: {},
+            onOpenAbout: {}, onShowWelcomeGuide: {},
+            routingPreferencesStore: makeIsolatedRoutingPreferencesStore(),
+            appLanguageStore: language ?? makeEnglishAppLanguageStore(),
+            updateChecker: makeThrowawayTestUpdateChecker(),
+            router: router, activator: ImmediateTestActivator(), onQuit: {}
+        )
+    }
+
+    private func deferredItems(in menu: NSMenu) -> [NSMenuItem] {
+        menu.items.filter { $0.representedObject is DeferredID }
+    }
+
+    private func popoverText(_ controller: MenuBarController) -> String? {
+        let view = controller.confirmationPopoverForTesting?.contentViewController?.view
+        return view?.subviews.compactMap { $0 as? NSTextField }.first?.stringValue
+    }
+
+    func testDeferredRowsAreNewestFirstWithSourceTextTooltipsAndSessionBoundary() throws {
+        let router = URLRouter()
+        let source = LinkSource.app(AppSender(name: "Slack", bundleIdentifier: "com.tinyspeck.slackmacgap", appURL: nil))
+        let web = router.deferLink(IncomingLink(url: URL(string: "https://example.com/web?x=1#fragment")!, source: source))
+        let fileURL = URL(fileURLWithPath: "/tmp/report final.html")
+        let file = router.deferLink(IncomingLink(url: fileURL))
+        let controller = makeController(router: router)
+        let menu = controller.menu
+
+        controller.menuNeedsUpdate(menu)
+
+        let rows = deferredItems(in: menu)
+        XCTAssertEqual(rows.map { $0.representedObject as? DeferredID }, [file.id, web.id])
+        XCTAssertEqual(rows.map(\.title), ["report final.html — Local file", "example.com — Slack"])
+        XCTAssertEqual(rows.map(\.toolTip), [fileURL.absoluteString, "https://example.com/web?x=1#fragment"])
+        let boundary = try XCTUnwrap(menu.items.first { $0.title == "Deferred links are cleared when Eligo quits." })
+        XCTAssertFalse(boundary.isEnabled)
+        XCTAssertNil(boundary.action)
+        XCTAssertNotNil(menu.item(withTitle: "2 links waiting"))
+    }
+
+    func testRepeatedHostRowsIncludeEnoughPathToDistinguishThem() {
+        let router = URLRouter()
+        let source = LinkSource.app(AppSender(name: "Slack", bundleIdentifier: nil, appURL: nil))
+        router.deferLink(IncomingLink(url: URL(string: "https://example.com/first?x=1")!, source: source))
+        router.deferLink(IncomingLink(url: URL(string: "https://example.com/a-very-long-path-component-that-needs-truncation?x=2#fragment")!, source: source))
+        let controller = makeController(router: router)
+        let menu = controller.menu
+
+        controller.menuNeedsUpdate(menu)
+
+        let rows = deferredItems(in: menu)
+        XCTAssertEqual(rows.count, 2)
+        XCTAssertEqual(rows[1].title, "example.com/first?x=1 — Slack")
+        XCTAssertTrue(rows[0].title.contains("…"), rows[0].title)
+        XCTAssertTrue(rows[0].title.hasPrefix("example.com/a-very-long-path"), rows[0].title)
+        XCTAssertTrue(rows[0].title.hasSuffix(" — Slack"), rows[0].title)
+        XCTAssertEqual(rows[0].toolTip, "https://example.com/a-very-long-path-component-that-needs-truncation?x=2#fragment")
+    }
+
+    func testRecallStartsRoutingSynchronouslyConsumesIDAndCannotBeReused() throws {
+        let router = URLRouter()
+        let link = IncomingLink(url: URL(string: "https://example.com/recalled")!, source: .unknown)
+        let deferred = router.deferLink(link)
+        var requests: [RoutingRequest] = []
+        router.setHandler { requests.append($0) }
+        let controller = makeController(router: router)
+        let menu = controller.menu
+        controller.menuNeedsUpdate(menu)
+        let item = try XCTUnwrap(deferredItems(in: menu).first { $0.representedObject as? DeferredID == deferred.id })
+
+        menu.performActionForItem(at: menu.index(of: item))
+
+        let request = try XCTUnwrap(requests.first)
+        XCTAssertEqual(requests.count, 1)
+        XCTAssertEqual(request.link, link)
+        XCTAssertTrue(request.explicitDecisionRequired)
+        XCTAssertEqual(router.activeRequestID, request.id)
+        XCTAssertTrue(router.deferredLinkStore.items.isEmpty)
+        XCTAssertTrue(deferredItems(in: menu).isEmpty)
+
+        NSApp.sendAction(try XCTUnwrap(item.action), to: item.target, from: item)
+        XCTAssertEqual(requests.count, 1, "A stale DeferredID click is a silent no-op")
+        request.finish()
+    }
+
+    func testRealMenuValidationGreysDeferredRowsWheneverRoutingHasAnyActiveRequest() throws {
+        let router = URLRouter()
+        let deferred = router.deferLink(IncomingLink(url: URL(string: "https://example.com/deferred")!))
+        var finishActive: (@MainActor @Sendable () -> Void)?
+        var requests: [RoutingRequest] = []
+        router.setHandler { request in
+            requests.append(request)
+            finishActive = request.finish
+        }
+        let controller = makeController(router: router)
+        let menu = controller.menu
+        controller.menuNeedsUpdate(menu)
+        func deferredItem() throws -> NSMenuItem {
+            try XCTUnwrap(deferredItems(in: menu).first { $0.representedObject as? DeferredID == deferred.id })
+        }
+        let item = try deferredItem()
+
+        menu.update()
+        XCTAssertTrue(item.isEnabled)
+
+        router.route(IncomingLink(url: URL(string: "https://example.com/active")!))
+        controller.menuNeedsUpdate(menu)
+        let request = try XCTUnwrap(requests.first)
+
+        let scanItem = try deferredItem()
+        scanItem.isEnabled = true
+        menu.update()
+        XCTAssertFalse(scanItem.isEnabled, "menu.update() must revalidate an active scan")
+
+        NSApp.sendAction(try XCTUnwrap(scanItem.action), to: scanItem.target, from: scanItem)
+        XCTAssertEqual(requests.count, 1, "A click lost to a newly active request is a silent no-op")
+        XCTAssertTrue(router.deferredLinkStore.contains(deferred.id), "The losing DeferredID stays in the store")
+
+        for surface in [UserInteractionSurface.chooser, .recovery, .ruleEditor] {
+            request.enter(.awaitingUser(UserInteractionContext(surface, isInFront: { false }, bringToFront: {})))
+            controller.menuNeedsUpdate(menu)
+            let awaitingItem = try deferredItem()
+            awaitingItem.isEnabled = true
+            menu.update()
+            XCTAssertFalse(awaitingItem.isEnabled, "\(surface) or a Cmd+Tab-frozen chooser keeps recall unavailable")
+        }
+        request.enter(.launching(LaunchToken()))
+        controller.menuNeedsUpdate(menu)
+        let launchingItem = try deferredItem()
+        launchingItem.isEnabled = true
+        menu.update()
+        XCTAssertFalse(launchingItem.isEnabled, "Launching keeps recall unavailable")
+        request.enter(.settlingActivation(ActivationToken()))
+        controller.menuNeedsUpdate(menu)
+        let settlingItem = try deferredItem()
+        settlingItem.isEnabled = true
+        menu.update()
+        XCTAssertFalse(settlingItem.isEnabled, "Settling keeps recall unavailable")
+
+        try XCTUnwrap(finishActive)()
+        controller.menuNeedsUpdate(menu)
+        let inactiveItem = try deferredItem()
+        inactiveItem.isEnabled = false
+        menu.update()
+        XCTAssertTrue(inactiveItem.isEnabled)
+    }
+
+    func testWaitingCountIncludesDeferredPendingAndOnlyNonFrontmostAwaitingActiveRequests() throws {
+        let router = URLRouter()
+        router.deferLink(IncomingLink(url: URL(string: "https://example.com/deferred")!))
+        var isInFront = true
+        var activeRequest: RoutingRequest?
+        router.setHandler { request in
+            activeRequest = request
+            request.enter(.awaitingUser(UserInteractionContext(.chooser, isInFront: { isInFront }, bringToFront: {})))
+        }
+        router.route(IncomingLink(url: URL(string: "https://example.com/active")!))
+        router.route(IncomingLink(url: URL(string: "https://example.com/pending")!))
+        let controller = makeController(router: router)
+        let menu = controller.menu
+        let request = try XCTUnwrap(activeRequest)
+
+        controller.menuNeedsUpdate(menu)
+        XCTAssertNotNil(menu.item(withTitle: "2 links waiting"))
+        XCTAssertNil(menu.item(withTitle: "3 links waiting"))
+
+        isInFront = false
+        for surface in [UserInteractionSurface.chooser, .recovery, .ruleEditor] {
+            request.enter(.awaitingUser(UserInteractionContext(surface, isInFront: { isInFront }, bringToFront: {})))
+            controller.menuNeedsUpdate(menu)
+            XCTAssertNotNil(menu.item(withTitle: "3 links waiting"), "\(surface) counts once while awaiting away from the front")
+        }
+
+        request.enter(.launching(LaunchToken()))
+        controller.menuNeedsUpdate(menu)
+        XCTAssertNotNil(menu.item(withTitle: "2 links waiting"))
+        request.enter(.settlingActivation(ActivationToken()))
+        controller.menuNeedsUpdate(menu)
+        XCTAssertNotNil(menu.item(withTitle: "2 links waiting"))
+
+        isInFront = true
+        try XCTUnwrap(activeRequest).finish()
+        controller.menuNeedsUpdate(menu)
+        XCTAssertNotNil(menu.item(withTitle: "1 link waiting"))
+    }
+
+    func testDeferredFeedbackUsesTheTransientPopoverOnceWithoutTheURL() async throws {
+        let router = URLRouter()
+        let controller = makeController(router: router)
+
+        controller.showDeferredLinkFeedback()
+        XCTAssertNil(controller.confirmationPopoverForTesting, "The click event finishes before feedback is posted")
+        await nextMainQueueTurn()
+
+        XCTAssertEqual(popoverText(controller), "Link still pending — return to it from the Eligo menu")
+        XCTAssertFalse(popoverText(controller)?.contains("https://") == true)
+    }
+
+    func testDeferredCopySwitchesLanguage() throws {
+        let (defaults, cleanup) = makeIsolatedUserDefaults()
+        defer { cleanup() }
+        let language = AppLanguageStore(userDefaults: defaults, systemPreferredLanguages: ["en-US"])
+        let router = URLRouter()
+        router.deferLink(IncomingLink(url: URL(string: "https://example.com/deferred")!, source: .unknown))
+        let controller = makeController(router: router, language: language)
+        let menu = controller.menu
+
+        language.select(.simplifiedChinese)
+        XCTAssertEqual(deferredItems(in: menu).first?.title, "example.com — 来源未知")
+        XCTAssertNotNil(menu.items.first { $0.title == "退出 Eligo 后会清空待处理链接。" })
+
+        language.select(.english)
+        XCTAssertEqual(deferredItems(in: menu).first?.title, "example.com — Unknown source")
+        XCTAssertNotNil(menu.items.first { $0.title == "Deferred links are cleared when Eligo quits." })
+    }
+
+    private func nextMainQueueTurn() async {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
+    }
+}

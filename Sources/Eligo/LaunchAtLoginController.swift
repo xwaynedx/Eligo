@@ -30,10 +30,6 @@ final class LaunchAtLoginController: ObservableObject {
         status == .requiresApproval
     }
 
-    var isAvailable: Bool {
-        status != .notFound
-    }
-
     func refresh() {
         status = service.status
     }

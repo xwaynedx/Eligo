@@ -28,6 +28,10 @@ _Avoid_: Supported Private Destination
 The transient interface in which the user selects an Open Destination for one link. Its browser list is the set of Installed Browser rows inside the chooser.
 _Avoid_: Browser list, picker popup
 
+**Deferred Link**:
+A link held in session memory after the user clicks outside the Browser Chooser or a recovery panel. It remains pending rather than opened or saved, is individually recallable from the status menu, and is cleared when Eligo quits. If uncertain delivery was recorded before deferral, the possible-prior-open warning appears only in a chooser for the recalled RoutingRequest, not merely when the original recovery flow continues. The Chinese interface calls it “待处理链接”, the same umbrella wording used for a frozen active link; English distinguishes a stored Deferred Link from the broader use of “pending” for waiting links.
+_Avoid_: Saved link, suspended link
+
 **Link Source**:
 The application that sent a link into Eligo, resolved from the open-url event at receipt time and shown as a "From <app>" line in the Browser Chooser and recovery panels. A local file open has no Link Source; a sender that cannot be resolved (for example a short-lived script) is shown as Unknown source.
 _Avoid_: Trigger source, sender app
@@ -37,7 +41,7 @@ The set of web domains whose links enter Eligo's domain-rule and chooser flow.
 _Avoid_: Whitelist, blacklist, blocked domains
 
 **Bypassed Link**:
-A link outside the Routing Scope that opens directly in the Bypass Destination without evaluating Domain Rules.
+A link outside the Routing Scope that opens directly in the Bypass Destination without evaluating Domain Rules, unless its RoutingRequest carries Explicit Decision Required after a Deferred Link is recalled.
 _Avoid_: Blocked link, ignored link
 
 **Bypass Destination**:
@@ -45,13 +49,21 @@ The normal Open Destination used for Bypassed Links. The Browser Chooser labels 
 _Avoid_: System default browser
 
 **Domain Rule**:
-A domain matcher that opens an Open Destination directly, unless Always Show Chooser is enabled. The chooser labels its destination “Rule target”（规则目标）. In the rule editor, “both scopes” (两种范围) means keeping two Domain Rules for the same host with different Open Destinations. The exact-host rule handles the host itself. The rule that includes subdomains sets their default destination unless a more specific rule matches.
+A domain matcher that opens an Open Destination directly, unless Always Show Chooser is enabled or the RoutingRequest carries Explicit Decision Required after a Deferred Link is recalled. The chooser labels its destination “Rule target”（规则目标）. In the rule editor, “both scopes” (两种范围) means keeping two Domain Rules for the same host with different Open Destinations. The exact-host rule handles the host itself. The rule that includes subdomains sets their default destination unless a more specific rule matches.
 _Avoid_: Routing Scope entry, browser default
 
 **Always Show Chooser**:
 A persistent user override that converts every direct-open decision into a Browser Chooser decision. The chooser selects the most recently used browser.
 _Avoid_: Ask next time, pause once
 
+**Explicit Decision Required**:
+The per-request constraint carried when a Deferred Link is recalled. It suppresses every automatic open for the whole RoutingRequest; neither a Browser Chooser nor a recovery presentation consumes it. A Destination Decision Surface is the Browser Chooser in which the user can select a Normal or Private Open Destination. An Infrastructure Recovery Surface is a pre-decision recovery used to repair scanning, enablement, availability, or configuration infrastructure; completing it must return to a Destination Decision Surface rather than opening automatically. This division covers pre-decision surfaces only: launch recovery happens after an explicit destination choice, so Try Again/Open Again is an explicit open, and the rule editor maps to the existing `UserInteractionSurface.ruleEditor` case. Saving a destination through that editor is also an explicit user choice for that request.
+_Avoid_: Always Show Chooser, force chooser
+
 **Recent Browser**:
 The browser from the most recent successful choice made explicitly in the Browser Chooser. Domain Rule and Bypassed Link opens do not change it. The chooser always selects its Normal destination.
 _Avoid_: Recent destination, rule preselection
+
+**Update Check**:
+The feature that checks whether a public release newer than the current version exists and informs the user without downloading or installing it.
+_Avoid_: Auto-update, updater

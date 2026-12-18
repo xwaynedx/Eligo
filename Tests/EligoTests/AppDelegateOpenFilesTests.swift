@@ -5,6 +5,43 @@ import XCTest
 
 @MainActor
 final class AppDelegateOpenFilesTests: XCTestCase {
+    func testWillFinishLaunchingReceivesGetURLBeforeRoutingIsReady() throws {
+        let fixture = try OpenFilesFixture()
+        defer { fixture.cleanup() }
+        let eventClass = AEEventClass(kInternetEventClass)
+        let eventID = AEEventID(kAEGetURL)
+        fixture.delegate.applicationWillFinishLaunching(
+            Notification(name: NSApplication.willFinishLaunchingNotification, object: NSApplication.shared)
+        )
+        defer {
+            NSAppleEventManager.shared().removeEventHandler(forEventClass: eventClass, andEventID: eventID)
+        }
+
+        let url = try XCTUnwrap(URL(string: "https://first.example/path?q=1#section"))
+        func sendURL() throws {
+            let event = NSAppleEventDescriptor(
+                eventClass: eventClass, eventID: eventID, targetDescriptor: .currentProcess(),
+                returnID: AEReturnID(kAutoGenerateReturnID), transactionID: AETransactionID(kAnyTransactionID)
+            )
+            event.setParam(NSAppleEventDescriptor(string: url.absoluteString), forKeyword: keyDirectObject)
+            _ = try event.sendEvent(options: [.waitForReply, .neverInteract], timeout: 3)
+        }
+
+        try sendURL()
+        XCTAssertEqual(fixture.router.pendingCount, 1)
+        XCTAssertNil(fixture.router.activeRequestID)
+
+        var received: [URL] = []
+        fixture.router.setHandler { request in
+            received.append(request.link.url)
+            request.finish()
+        }
+        XCTAssertEqual(received, [url])
+
+        try sendURL()
+        XCTAssertEqual(received, [url, url])
+    }
+
     func testColdAndWarmBatchesReplyOnceAndActuallyRetainOrDeliverEverySupportedFile() throws {
         let batches: [(files: [String], accepted: [String])] = [
             ([], []),
@@ -144,7 +181,8 @@ private final class OpenFilesFixture {
             defaultBrowserController: DefaultBrowserController(
                 manager: ControlledDefaultBrowserHandlers(), bundleIdentifier: "test.openfiles"
             ),
-            urlRouter: router, replyToOpenOrPrint: { sender, reply in
+            urlRouter: router, updateChecker: makeTestUpdateChecker(userDefaults: defaults),
+            replyToOpenOrPrint: { sender, reply in
                 XCTAssertTrue(sender === NSApplication.shared)
                 replies.values.append(reply)
             }

@@ -219,4 +219,65 @@ final class URLRouterTests: XCTestCase {
         }
         XCTAssertEqual(received, urls)
     }
+
+    func testDeferredLinksAreNewestFirstAndRepeatedURLsStayIndependent() throws {
+        let router = URLRouter()
+        let url = URL(string: "https://example.com/repeated")!
+        let source = LinkSource.app(AppSender(name: "Sender", bundleIdentifier: "test.sender", appURL: nil))
+
+        let first = router.deferLink(IncomingLink(url: url, source: source))
+        let second = router.deferLink(IncomingLink(url: url, source: source))
+
+        XCTAssertEqual(router.deferredLinkStore.items.map(\.id), [second.id, first.id])
+        XCTAssertNotEqual(first.id, second.id)
+        XCTAssertEqual(router.deferredLinkStore.items.map(\.link), [
+            IncomingLink(url: url, source: source),
+            IncomingLink(url: url, source: source)
+        ])
+    }
+
+    func testRecallConsumesDeferredIDAndStartsExplicitDecisionRequestSynchronously() throws {
+        let router = URLRouter()
+        let link = IncomingLink(url: URL(string: "https://example.com/recalled")!, source: .unknown)
+        let deferred = router.deferLink(link)
+        var requests: [RoutingRequest] = []
+        router.setHandler { requests.append($0) }
+
+        XCTAssertTrue(router.recallDeferredLink(id: deferred.id))
+
+        let request = try XCTUnwrap(requests.first)
+        XCTAssertEqual(requests.count, 1)
+        XCTAssertEqual(request.link, link)
+        XCTAssertTrue(request.explicitDecisionRequired)
+        XCTAssertEqual(router.activeRequestID, request.id)
+        XCTAssertTrue(router.deferredLinkStore.items.isEmpty)
+
+        XCTAssertFalse(router.recallDeferredLink(id: deferred.id))
+        XCTAssertEqual(requests.count, 1, "The consumed DeferredID cannot create a second active request")
+    }
+
+    func testRecallWhileActiveOrWithoutHandlerIsASilentNoOpThatRetainsTheItem() throws {
+        let router = URLRouter()
+        let deferred = router.deferLink(IncomingLink(url: URL(string: "https://example.com/deferred")!))
+        XCTAssertFalse(router.recallDeferredLink(id: deferred.id))
+        XCTAssertEqual(router.deferredLinkStore.items.map(\.id), [deferred.id])
+
+        var activeCompletion: (@MainActor @Sendable () -> Void)?
+        var requests: [RoutingRequest] = []
+        router.setHandler { request in
+            requests.append(request)
+            activeCompletion = request.finish
+        }
+        router.route(IncomingLink(url: URL(string: "https://example.com/active")!))
+        XCTAssertEqual(requests.count, 1)
+
+        XCTAssertFalse(router.recallDeferredLink(id: deferred.id))
+        XCTAssertEqual(requests.count, 1)
+        XCTAssertEqual(router.deferredLinkStore.items.map(\.id), [deferred.id])
+
+        try XCTUnwrap(activeCompletion)()
+        XCTAssertTrue(router.recallDeferredLink(id: deferred.id))
+        XCTAssertEqual(requests.count, 2)
+        XCTAssertNotEqual(requests[0].id, requests[1].id)
+    }
 }

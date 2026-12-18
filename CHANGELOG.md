@@ -4,10 +4,24 @@ English | [简体中文](CHANGELOG.zh-CN.md)
 
 ## Unreleased
 
+Eligo 0.3.0 is the first version to include a prebuilt Mac app alongside the source code.
+
+### Features
+
+- Added Prebuilt App Download through GitHub Releases as a universal application ZIP. The app inside the ZIP is ad-hoc signed and requires manual approval in macOS when opened after download.
+- Added Update Check: a manual **Check for Updates…** menu item and an optional **Automatically Check for Updates** setting in General. Eligo only checks and prompts; it does not download or install updates.
+
 ### Changes
 
+- Clicking outside the Browser Chooser or a recovery panel now defers the link instead of discarding it. Deferred links are kept in session memory, listed individually in the status menu, recalled only when no routing request is active, and always require an explicit destination decision; when a link with uncertain prior delivery is recalled, the chooser warns that it may already have been opened. Deferred links are cleared when Eligo quits.
 - Separate launch delivery from activation: accepted launches stop waiting after 2.5 seconds warm or 5 seconds cold, without resending the link. Failed or uncertain delivery keeps the link in a recovery panel with keyboard navigation, explicit retry, and Copy Link and Open Settings.
 - The status menu shows queued links, returns to the current chooser, recovery panel or rule draft, and allows stopping an activation wait. Passive focus loss preserves pending links and drafts.
+- Reduced stuttering when scrolling through long lists of Domain Rules. Eligo now builds each destination menu when you open it or focus it with the keyboard.
+
+### Fixes
+
+- Fixed an issue where the first link could be lost if Eligo was not already running.
+- Fixed a bug that could prevent you from turning on **Launch at Login** for the first time in General settings.
 
 ### Support scope
 

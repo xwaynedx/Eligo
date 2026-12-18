@@ -78,11 +78,11 @@ struct LaunchAtLoginSetupStep: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
+            // A first registration can succeed even when mainApp.status is .notFound.
             Toggle(
                 appLanguageStore.text("Launch at Login"),
                 isOn: enabledBinding
             )
-            .disabled(!launchAtLoginController.isAvailable)
 
             Text(appLanguageStore.text("Keep Eligo available in the menu bar after you sign in."))
                 .font(.caption)
@@ -98,10 +98,6 @@ struct LaunchAtLoginSetupStep: View {
                     action: launchAtLoginController.openLoginItemsSettings
                 )
                 .controlSize(.small)
-            } else if !launchAtLoginController.isAvailable {
-                Text(appLanguageStore.text("Launch at Login is unavailable in this app bundle."))
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
             }
 
             if launchAtLoginController.lastErrorMessage != nil {

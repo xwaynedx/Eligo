@@ -67,16 +67,19 @@ final class ChooserPresentationLifecycleTests: XCTestCase {
         }
     }
 
-    func testOldSelectionAndEscapeCallbacksCannotEndNextPresentation() throws {
+    func testOldSelectionAndEscapeCallbacksCannotEndNextPresentationAndReplacementDoesNotDefer() throws {
         var panels: [NSPanel] = []
+        var deferred: [IncomingLink] = []
         let controller = ChooserWindowController(
             appLanguageStore: makeEnglishAppLanguageStore(), displayPanel: { panels.append($0) },
-            mouseEvents: ChooserMouseEventSource().events
+            mouseEvents: ChooserMouseEventSource().events,
+            onDeferLink: { deferred.append($0) }
         )
         var results: [Int] = []
         present(controller) { _ in results.append(1) }
         let oldView = try XCTUnwrap(browserChooserView(in: panels[0].contentView))
         present(controller) { _ in results.append(2) }
+        XCTAssertTrue(deferred.isEmpty, "Internal replacement tears down without deferring")
         oldView.onCancel?()
         oldView.onSelect?(OpenDestination(browser: makeBrowser(name: "Test", bundleIdentifier: "test.browser"), mode: .normal))
         XCTAssertEqual(results, [1])
@@ -85,7 +88,7 @@ final class ChooserPresentationLifecycleTests: XCTestCase {
         XCTAssertEqual(results, [1, 2])
     }
 
-    func testOldWindowResignationCannotCancelNextPresentation() throws {
+    func testOldWindowResignationCannotFinishNextPresentation() throws {
         var panels: [NSPanel] = []
         let mouse = ChooserMouseEventSource()
         let controller = ChooserWindowController(
@@ -105,43 +108,50 @@ final class ChooserPresentationLifecycleTests: XCTestCase {
         XCTAssertEqual(results, [1, 2])
     }
 
-    func testOutsideClicksCancelOnceForEveryMouseButtonWithOrWithoutKeyFocus() throws {
+    func testOutsideClicksDeferOnceForEveryMouseButtonWithOrWithoutKeyFocus() throws {
         for type in [NSEvent.EventType.leftMouseDown, .rightMouseDown, .otherMouseDown] {
             for global in [false, true] {
                 let mouse = ChooserMouseEventSource()
                 var panel: NSPanel?
+                var deferred: [IncomingLink] = []
                 let controller = ChooserWindowController(
                     appLanguageStore: makeEnglishAppLanguageStore(), displayPanel: { panel = $0 },
-                    mouseEvents: mouse.events, now: { mouse.now }
+                    mouseEvents: mouse.events, now: { mouse.now },
+                    onDeferLink: { deferred.append($0) }
                 )
-                var cancellations = 0
+                var completions = 0
                 present(controller) { destination in
                     XCTAssertNil(destination)
                     XCTAssertEqual(mouse.removed, [1, 2]) // Removed before completion can show another link.
-                    cancellations += 1
+                    completions += 1
                 }
                 let current = try XCTUnwrap(panel)
                 controller.windowDidResignKey(Notification(name: NSWindow.didResignKeyNotification, object: current))
-                XCTAssertEqual(cancellations, 0)
+                XCTAssertEqual(completions, 0)
                 let other = NSPanel(contentRect: .zero, styleMask: [], backing: .buffered, defer: false)
                 let event = mouse.click(type, in: other)
                 for _ in 0..<2 {
                     if global { mouse.globalHandlers[0](event) }
                     else { XCTAssertTrue(mouse.localHandlers[0](event) === event) }
                 }
-                XCTAssertEqual(cancellations, 1)
+                XCTAssertEqual(completions, 1)
+                XCTAssertEqual(deferred.map(\.url), [URL(string: "https://example.com")!])
                 XCTAssertEqual(mouse.masks, Array(repeating: [.leftMouseDown, .rightMouseDown, .otherMouseDown], count: 2))
             }
         }
     }
 
-    func testInsideAndPredatingClicksDoNotDismissOrSwallowInput() throws {
+    func testInsideAndPredatingClicksDoNotDismissOrSwallowInputAndEscapeDiscards() throws {
         let mouse = ChooserMouseEventSource()
         let statusWindow = NSPanel(contentRect: .zero, styleMask: [], backing: .buffered, defer: false)
+        let menuWindow = NSPanel(contentRect: .zero, styleMask: [], backing: .buffered, defer: false)
         var panel: NSPanel?
+        var deferred: [IncomingLink] = []
         let controller = ChooserWindowController(
             appLanguageStore: makeEnglishAppLanguageStore(), displayPanel: { panel = $0 },
-            mouseEvents: mouse.events, isStatusItemClick: { $0.window === statusWindow }, now: { mouse.now }
+            mouseEvents: mouse.events,
+            isStatusItemClick: { $0.window === statusWindow || $0.window === menuWindow }, now: { mouse.now },
+            onDeferLink: { deferred.append($0) }
         )
         var completions = 0
         present(controller) { _ in completions += 1 }
@@ -149,9 +159,11 @@ final class ChooserPresentationLifecycleTests: XCTestCase {
         for type in [NSEvent.EventType.leftMouseDown, .rightMouseDown, .otherMouseDown] {
             let inside = mouse.click(type, in: current)
             XCTAssertTrue(mouse.localHandlers[0](inside) === inside)
-            let statusClick = mouse.click(type, in: statusWindow)
-            XCTAssertTrue(mouse.localHandlers[0](statusClick) === statusClick)
-            mouse.globalHandlers[0](statusClick)
+            for eligoWindow in [statusWindow, menuWindow] {
+                let statusClick = mouse.click(type, in: eligoWindow)
+                XCTAssertTrue(mouse.localHandlers[0](statusClick) === statusClick)
+                mouse.globalHandlers[0](statusClick)
+            }
             for timestamp in [mouse.now - 1, mouse.now] {
                 let old = mouse.click(type, at: timestamp)
                 mouse.globalHandlers[0](old)
@@ -163,9 +175,10 @@ final class ChooserPresentationLifecycleTests: XCTestCase {
         current.sendEvent(chooserKeyEvent(keyCode: 53, characters: "\u{1B}", windowNumber: current.windowNumber))
         XCTAssertEqual(completions, 1)
         XCTAssertEqual(mouse.removed, [1, 2])
+        XCTAssertTrue(deferred.isEmpty, "Esc is an explicit discard, not a defer")
     }
 
-    func testStaleOutsideClickCallbacksCannotCancelNextPresentation() throws {
+    func testStaleOutsideClickCallbacksCannotFinishNextPresentation() throws {
         let mouse = ChooserMouseEventSource()
         var panels: [NSPanel] = []
         let controller = ChooserWindowController(
@@ -225,7 +238,7 @@ final class ChooserPresentationLifecycleTests: XCTestCase {
         }
     }
 
-    func testOneOutsideClickCannotCancelSynchronousNextPresentation() throws {
+    func testOneOutsideClickCannotFinishSynchronousNextPresentation() throws {
         let mouse = ChooserMouseEventSource()
         let controller = ChooserWindowController(
             appLanguageStore: makeEnglishAppLanguageStore(), displayPanel: { _ in },
@@ -287,7 +300,91 @@ final class ChooserPresentationLifecycleTests: XCTestCase {
         XCTAssertEqual(mouse.removed, [1, 2])
     }
 
-    func testNativeLocalMonitorCancelsOutsideClickWithoutSwallowingItsDelivery() throws {
+    func testRecoveryEscapeCancelAndReplacementDoNotDefer() throws {
+        for useEscape in [false, true] {
+            var panels: [NSPanel] = []
+            var deferred: [IncomingLink] = []
+            let controller = ChooserWindowController(
+                appLanguageStore: makeEnglishAppLanguageStore(), displayPanel: { panels.append($0) },
+                mouseEvents: ChooserMouseEventSource().events,
+                onDeferLink: { deferred.append($0) }
+            )
+            var cancellations = 0
+            controller.presentRecovery(
+                link: IncomingLink(url: URL(string: "https://example.com/recovery")!),
+                message: "Recovery", actions: [],
+                copyAndOpenSettings: ChooserRecoveryAction(title: "Copy Link and Open Settings") {},
+                onCancel: { cancellations += 1 }
+            )
+            let panel = try XCTUnwrap(panels.first)
+            if useEscape {
+                panel.sendEvent(chooserKeyEvent(keyCode: 53, characters: "\u{1B}", windowNumber: panel.windowNumber))
+            } else {
+                try XCTUnwrap(findButton("Cancel", in: panel.contentView)).performClick(nil)
+            }
+            XCTAssertEqual(cancellations, 1)
+            XCTAssertTrue(deferred.isEmpty, useEscape ? "Recovery Esc discards without deferring" : "Recovery Cancel discards without deferring")
+        }
+
+        var panels: [NSPanel] = []
+        var deferred: [IncomingLink] = []
+        let controller = ChooserWindowController(
+            appLanguageStore: makeEnglishAppLanguageStore(), displayPanel: { panels.append($0) },
+            mouseEvents: ChooserMouseEventSource().events,
+            onDeferLink: { deferred.append($0) }
+        )
+        var cancellations = 0
+        controller.presentRecovery(
+            link: IncomingLink(url: URL(string: "https://example.com/first")!),
+            message: "First", actions: [],
+            copyAndOpenSettings: ChooserRecoveryAction(title: "Copy Link and Open Settings") {},
+            onCancel: { cancellations += 1 }
+        )
+        controller.presentRecovery(
+            link: IncomingLink(url: URL(string: "https://example.com/second")!),
+            message: "Second", actions: [],
+            copyAndOpenSettings: ChooserRecoveryAction(title: "Copy Link and Open Settings") {},
+            onCancel: {}
+        )
+        XCTAssertEqual(cancellations, 1)
+        XCTAssertEqual(panels.count, 2)
+        XCTAssertTrue(deferred.isEmpty, "Internal recovery replacement tears down without deferring")
+    }
+
+    func testOutsideClickFinishIsSynchronousWhileFadeCompletionOrdersOut() async throws {
+        let mouse = ChooserMouseEventSource()
+        var panel: NSPanel?
+        var deferred: [IncomingLink] = []
+        let controller = ChooserWindowController(
+            appLanguageStore: makeEnglishAppLanguageStore(),
+            displayPanel: {
+                panel = $0
+                $0.orderFrontRegardless()
+            },
+            mouseEvents: mouse.events,
+            now: { mouse.now },
+            onDeferLink: { deferred.append($0) }
+        )
+        var completions = 0
+        present(controller) { destination in
+            XCTAssertNil(destination)
+            completions += 1
+        }
+        let current = try XCTUnwrap(panel)
+        XCTAssertTrue(current.isVisible)
+
+        mouse.globalHandlers[0](mouse.click())
+        mouse.globalHandlers[0](mouse.click(at: mouse.now + 2))
+
+        XCTAssertEqual(completions, 1, "The routing request finishes synchronously in the monitor callback")
+        XCTAssertEqual(deferred.count, 1, "A second independent click during the fade cannot defer the same link again")
+        XCTAssertTrue(current.ignoresMouseEvents)
+        XCTAssertTrue(current.isVisible, "The visual fade may outlive the finished routing request")
+        let orderedOut = try await waitUntil(timeout: 1) { !current.isVisible }
+        XCTAssertTrue(orderedOut, "Fade completion must orderOut the old panel")
+    }
+
+    func testNativeLocalMonitorDefersOutsideClickWithoutSwallowingItsDelivery() throws {
         let mouse = ChooserMouseEventSource()
         let native = ChooserMouseEvents()
         // Exercise NSApplication -> real NSEvent local monitor -> controller.
@@ -300,8 +397,10 @@ final class ChooserPresentationLifecycleTests: XCTestCase {
                 else { native.remove(token) }
             }
         )
+        var deferred: [IncomingLink] = []
         let controller = ChooserWindowController(
-            appLanguageStore: makeEnglishAppLanguageStore(), displayPanel: { _ in }, mouseEvents: events
+            appLanguageStore: makeEnglishAppLanguageStore(), displayPanel: { _ in }, mouseEvents: events,
+            onDeferLink: { deferred.append($0) }
         )
         var cancellations = 0
         present(controller) { _ in cancellations += 1 }
@@ -309,8 +408,14 @@ final class ChooserPresentationLifecycleTests: XCTestCase {
         let event = mouse.click(in: receiver, at: ProcessInfo.processInfo.systemUptime + 1)
         NSApplication.shared.sendEvent(event)
         XCTAssertEqual(cancellations, 1)
+        XCTAssertEqual(deferred.count, 1)
         XCTAssertEqual(receiver.received.count, 1)
         XCTAssertTrue(receiver.received.first === event)
+    }
+
+    private func findButton(_ title: String, in view: NSView?) -> NSButton? {
+        if let button = view as? NSButton, button.title == title { return button }
+        return view?.subviews.lazy.compactMap { self.findButton(title, in: $0) }.first
     }
 
     private func present(_ controller: ChooserWindowController, completion: @escaping (OpenDestination?) -> Void) {

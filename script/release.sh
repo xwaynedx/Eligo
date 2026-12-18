@@ -14,6 +14,10 @@ Usage: script/release.sh [--adhoc] [--notarize]
 
 Creates a Release .app and ZIP with a SHA-256 checksum.
 
+Options:
+  --adhoc             Build an unnotarized ad-hoc package; users must manually allow it in macOS
+  --notarize          Notarize the Developer ID package with NOTARY_PROFILE
+
 Environment:
   VERSION             Marketing version (default: VERSION file)
   BUILD_NUMBER        Positive integer build number (default: 1)
@@ -23,6 +27,13 @@ Environment:
   SIGNING_IDENTITY    Developer ID Application identity (required unless --adhoc)
   NOTARY_PROFILE      notarytool keychain profile (required with --notarize)
 USAGE
+}
+
+word_list_contains() {
+  case " $1 " in
+    *" $2 "*) return 0 ;;
+    *) return 1 ;;
+  esac
 }
 
 NOTARIZE=false
@@ -51,12 +62,37 @@ fi
 if $ADHOC; then
   SIGNING_IDENTITY="-"
 elif [[ -z "$SIGNING_IDENTITY" ]]; then
-  echo "SIGNING_IDENTITY is required for a distributable build. Use --adhoc only for local verification." >&2
+  echo "SIGNING_IDENTITY is required for a Developer ID build. Use --adhoc for an unnotarized ad-hoc package that users must manually allow in macOS." >&2
   exit 2
 fi
 if $NOTARIZE && { $ADHOC || [[ -z "$NOTARY_PROFILE" ]]; }; then
   echo "--notarize requires Developer ID signing and NOTARY_PROFILE." >&2
   exit 2
+fi
+
+read -r -a REQUESTED_ARCH_ARRAY <<< "$ARCHS"
+if ((${#REQUESTED_ARCH_ARRAY[@]} == 0)); then
+  echo "ARCHS must contain at least one architecture." >&2
+  exit 2
+fi
+UNIQUE_ARCH_LIST=""
+for arch in "${REQUESTED_ARCH_ARRAY[@]}"; do
+  case "$arch" in
+    arm64|x86_64) ;;
+    *)
+      echo "Unsupported architecture in ARCHS: $arch" >&2
+      exit 2
+      ;;
+  esac
+  if ! word_list_contains "$UNIQUE_ARCH_LIST" "$arch"; then
+    UNIQUE_ARCH_LIST="${UNIQUE_ARCH_LIST:+$UNIQUE_ARCH_LIST }$arch"
+  fi
+done
+read -r -a ARCH_ARRAY <<< "$UNIQUE_ARCH_LIST"
+if word_list_contains "$UNIQUE_ARCH_LIST" arm64 && word_list_contains "$UNIQUE_ARCH_LIST" x86_64; then
+  ARCHITECTURE_SUFFIX="universal"
+else
+  ARCHITECTURE_SUFFIX="$UNIQUE_ARCH_LIST"
 fi
 
 export HOME="$ROOT_DIR/.build-home"
@@ -67,7 +103,7 @@ CONTENTS="$APP_BUNDLE/Contents"
 EXECUTABLE="$CONTENTS/MacOS/$APP_NAME"
 RESOURCES="$CONTENTS/Resources"
 INFO_PLIST="$CONTENTS/Info.plist"
-ARTIFACT_BASENAME="$APP_NAME-$VERSION-$BUILD_NUMBER"
+ARTIFACT_BASENAME="$APP_NAME-$VERSION-macos-$ARCHITECTURE_SUFFIX"
 ZIP_PATH="$RELEASE_DIR/$ARTIFACT_BASENAME.zip"
 CHECKSUM_PATH="$ZIP_PATH.sha256"
 
@@ -75,7 +111,6 @@ mkdir -p "$HOME" "$CLANG_MODULE_CACHE_PATH"
 rm -rf "$APP_BUNDLE" "$ZIP_PATH" "$CHECKSUM_PATH"
 mkdir -p "$CONTENTS/MacOS" "$RESOURCES"
 
-read -r -a ARCH_ARRAY <<< "$ARCHS"
 BUILD_ARGS=(--configuration release --disable-sandbox)
 for arch in "${ARCH_ARRAY[@]}"; do
   BUILD_ARGS+=(--arch "$arch")
@@ -85,6 +120,16 @@ swift build "${BUILD_ARGS[@]}"
 BIN_DIR="$(swift build "${BUILD_ARGS[@]}" --show-bin-path)"
 cp "$BIN_DIR/$APP_NAME" "$EXECUTABLE"
 chmod 755 "$EXECUTABLE"
+if ! LIPO_ARCHS="$(/usr/bin/lipo -archs "$EXECUTABLE")"; then
+  echo "Could not inspect release executable architectures with lipo." >&2
+  exit 1
+fi
+for required_arch in "${ARCH_ARRAY[@]}"; do
+  if ! word_list_contains "$LIPO_ARCHS" "$required_arch"; then
+    echo "Release executable is missing required architecture: $required_arch" >&2
+    exit 1
+  fi
+done
 
 cp "$ROOT_DIR/Resources/Info.plist" "$INFO_PLIST"
 /usr/libexec/PlistBuddy -c "Set :CFBundleIdentifier $BUNDLE_ID" "$INFO_PLIST"
@@ -124,7 +169,7 @@ echo "Release app: $APP_BUNDLE"
 echo "Release ZIP: $ZIP_PATH"
 echo "SHA-256: $(cut -d ' ' -f 1 "$CHECKSUM_PATH")"
 if $ADHOC; then
-  echo "Local validation only: the app uses an ad-hoc signature and cannot pass public Gatekeeper checks."
+  echo "Unnotarized ad-hoc package: users must manually allow the app in macOS before opening it."
 elif ! $NOTARIZE; then
-  echo "Signed but not notarized. Re-run with --notarize and NOTARY_PROFILE before public distribution."
+  echo "Signed but not notarized. The current public release flow uses --adhoc; the Developer ID upgrade path requires --notarize and NOTARY_PROFILE."
 fi

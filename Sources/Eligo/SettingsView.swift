@@ -37,6 +37,7 @@ struct SettingsView: View, AppLocalizing {
     @ObservedObject var sectionSelection: SettingsSectionSelection
     @ObservedObject var defaultBrowserController: DefaultBrowserController
     @ObservedObject var scopePresentation: ScopeEditorPresentation
+    @ObservedObject var updateChecker: UpdateChecker
     @State var pendingDestructiveAction: PendingDestructiveAction?
 
     var availableDestinations: [OpenDestination] {
@@ -68,6 +69,7 @@ struct SettingsView: View, AppLocalizing {
         domainRuleSession: DomainRuleSettingsSession,
         sectionSelection: SettingsSectionSelection,
         scopePresentation: ScopeEditorPresentation,
+        updateChecker: UpdateChecker,
         browserAppPicker: any BrowserAppPicking = BrowserAppPicker()
     ) {
         _routingSettingsEditor = ObservedObject(wrappedValue: routingSettingsEditor)
@@ -80,6 +82,7 @@ struct SettingsView: View, AppLocalizing {
         _domainRuleSession = ObservedObject(wrappedValue: domainRuleSession)
         _sectionSelection = ObservedObject(wrappedValue: sectionSelection)
         _scopePresentation = ObservedObject(wrappedValue: scopePresentation)
+        _updateChecker = ObservedObject(wrappedValue: updateChecker)
     }
 
     var generalSettings: GeneralSettingsView {
@@ -98,7 +101,8 @@ struct SettingsView: View, AppLocalizing {
             onEditScope: presentScopeEditor,
             onSetAlwaysShowChooser: setAlwaysShowChooser,
             appLanguageStore: appLanguageStore,
-            launchAtLoginController: launchAtLoginController
+            launchAtLoginController: launchAtLoginController,
+            updateChecker: updateChecker
         )
     }
 

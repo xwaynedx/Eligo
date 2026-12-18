@@ -7,6 +7,52 @@ import XCTest
 
 @MainActor
 final class BrowserSettingsIntegrationTests: XCTestCase {
+    func testLaunchAtLoginAllowsFirstRegistrationAndRetryWhenRecordIsMissing() async throws {
+        let app = NSApplication.shared
+        let enhancedUI = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let wasEnhanced = app.accessibilityAttributeValue(enhancedUI) as? Bool ?? false
+        app.accessibilitySetValue(true, forAttribute: enhancedUI)
+        defer { app.accessibilitySetValue(wasEnhanced, forAttribute: enhancedUI) }
+
+        let fixture = try BrowserSettingsFixture()
+        defer { fixture.cleanup() }
+        let service = StubLaunchItemService(status: .notFound)
+        let login = LaunchAtLoginController(service: service)
+        let settings = SettingsWindowController(
+            browserRepository: fixture.repository, routingPreferencesStore: fixture.routing,
+            appLanguageStore: fixture.language, launchAtLoginController: login,
+            defaultBrowserController: DefaultBrowserController(manager: fixture.defaultHandlers, bundleIdentifier: "test.eligo"),
+            applicationPresentationController: ApplicationPresentationController(application: BrowserTestApplication()),
+            updateChecker: makeTestUpdateChecker(userDefaults: fixture.defaults)
+        )
+        let window = try XCTUnwrap(settings.window)
+        settings.show()
+        defer { settings.close() }
+
+        let toggle = try await accessibilityElement(in: window, text: "Launch at Login")
+        XCTAssertEqual(toggle.isAccessibilityEnabled?(), true)
+        XCTAssertEqual(service.registerCallCount, 0)
+        service.error = CocoaError(.fileWriteNoPermission)
+        XCTAssertTrue(toggle.accessibilityPerformPress?() ?? false)
+        _ = try await accessibilityElement(in: window, text: "Could not update Launch at Login.")
+        XCTAssertEqual(login.status, .notFound)
+        XCTAssertFalse(login.isEnabled)
+
+        service.error = nil
+        let retry = try await accessibilityElement(in: window, text: "Launch at Login")
+        XCTAssertEqual(retry.isAccessibilityEnabled?(), true)
+        XCTAssertTrue(retry.accessibilityPerformPress?() ?? false)
+        try await waitForSettingsUI { login.isEnabled }
+        XCTAssertEqual(service.registerCallCount, 2)
+        XCTAssertNil(login.lastErrorMessage)
+        let enabled = try await accessibilityElement(in: window, text: "Launch at Login")
+        XCTAssertTrue(enabled.accessibilityPerformPress?() ?? false)
+        try await waitForSettingsUI { login.status == .notRegistered }
+        XCTAssertEqual(service.unregisterCallCount, 1)
+        let disabled = try await accessibilityElement(in: window, text: "Launch at Login")
+        XCTAssertEqual(disabled.isAccessibilityEnabled?(), true)
+    }
+
     func testMenuRecallsTheFrontmostNestedPasteSheetAndPreservesItsDraft() async throws {
         let app = NSApplication.shared
         try XCTSkipUnless(app.isRunning && app.activationPolicy() != .prohibited, "需要可前置的 AppKit 事件循环")
@@ -16,7 +62,8 @@ final class BrowserSettingsIntegrationTests: XCTestCase {
             browserRepository: fixture.repository, routingPreferencesStore: fixture.routing, appLanguageStore: fixture.language,
             launchAtLoginController: LaunchAtLoginController(service: fixture.launchService),
             defaultBrowserController: DefaultBrowserController(manager: fixture.defaultHandlers, bundleIdentifier: "test.eligo"),
-            applicationPresentationController: ApplicationPresentationController()
+            applicationPresentationController: ApplicationPresentationController(),
+            updateChecker: makeTestUpdateChecker(userDefaults: fixture.defaults)
         )
         let window = try XCTUnwrap(settings.window)
         settings.show()
@@ -37,28 +84,49 @@ final class BrowserSettingsIntegrationTests: XCTestCase {
             request.enter(.awaitingUser(settings.pendingRuleContext))
             settings.requestRuleFromChooser(host: "pending.example", destination: target) { _ in request.finish() }
         }
+        defer { router.setHandler(nil) }
         let controller = MenuBarController(onOpenSettings: {}, onRescanBrowsers: {}, onHelpSetDefaultBrowser: {},
-            onOpenAbout: {}, onShowWelcomeGuide: {}, routingPreferencesStore: fixture.routing, appLanguageStore: fixture.language,
+            onOpenAbout: {}, onShowWelcomeGuide: {}, routingPreferencesStore: fixture.routing, appLanguageStore: fixture.language, updateChecker: makeTestUpdateChecker(userDefaults: fixture.defaults),
             router: router, activator: ImmediateTestActivator(), onQuit: {})
         router.route(IncomingLink(url: URL(string: "https://pending.example/")!))
         router.route(IncomingLink(url: URL(string: "https://second.example/")!))
         let menu = controller.menu
         let recallTitle = "Return to Pending Link"
-        try await waitForSettingsUI { app.isActive && pasteSheet.isKeyWindow }
+
+        func waitForPasteSheetInFront(
+            after step: String, file: StaticString = #filePath, line: UInt = #line
+        ) async throws -> Bool {
+            let ready = try await waitUntil(timeout: 3) {
+                app.isActive && window.isVisible && window.isOnActiveSpace && !window.isMiniaturized &&
+                app.keyWindow === pasteSheet && pasteSheet.isKeyWindow
+            }
+            if !ready {
+                let osFront = NSWorkspace.shared.frontmostApplication?.processIdentifier == ProcessInfo.processInfo.processIdentifier
+                XCTFail(
+                    "Timed out waiting for paste sheet after \(step): active=\(app.isActive) osFront=\(osFront) " +
+                    "key=\(app.keyWindow?.windowNumber ?? 0) paste=\(pasteSheet.windowNumber) isKey=\(pasteSheet.isKeyWindow) " +
+                    "space=\(window.isOnActiveSpace) visible=\(window.isVisible) mini=\(window.isMiniaturized) " +
+                    "scopeAttached=\(window.attachedSheet === scopeSheet) pasteAttached=\(scopeSheet.attachedSheet === pasteSheet)",
+                    file: file, line: line
+                )
+            }
+            return ready
+        }
+
+        guard try await waitForPasteSheetInFront(after: "initial presentation") else { return }
         controller.menuNeedsUpdate(menu)
         XCTAssertNil(menu.item(withTitle: recallTitle))
         window.orderOut(nil)
         controller.menuNeedsUpdate(menu)
         let recall = try XCTUnwrap(menu.item(withTitle: recallTitle))
         menu.performActionForItem(at: menu.index(of: recall))
-        try await waitForSettingsUI { window.isVisible && app.keyWindow === pasteSheet }
+        guard try await waitForPasteSheetInFront(after: "menu recall") else { return }
         controller.menuNeedsUpdate(menu)
         XCTAssertNil(menu.item(withTitle: recallTitle))
         XCTAssertTrue(scopeSheet.attachedSheet === pasteSheet)
         XCTAssertEqual(scope.session.pasteDraft?.id, pasteID)
         XCTAssertEqual(scope.session.pasteDraft?.text, "draft.example")
         XCTAssertEqual(router.pendingCount, 1)
-        router.setHandler(nil)
     }
 
     func testQueuedLinksWaitForNativeEditorHandoffAndRecovery() async throws {
@@ -75,7 +143,8 @@ final class BrowserSettingsIntegrationTests: XCTestCase {
                 browserRepository: fixture.repository, routingPreferencesStore: fixture.routing,
                 appLanguageStore: fixture.language, launchAtLoginController: LaunchAtLoginController(service: fixture.launchService),
                 defaultBrowserController: DefaultBrowserController(manager: fixture.defaultHandlers, bundleIdentifier: "test.eligo"),
-                applicationPresentationController: ApplicationPresentationController(application: BrowserTestApplication())
+                applicationPresentationController: ApplicationPresentationController(application: BrowserTestApplication()),
+                updateChecker: makeTestUpdateChecker(userDefaults: fixture.defaults)
             )
             let window = try XCTUnwrap(settings.window)
             settings.show()
@@ -109,7 +178,7 @@ final class BrowserSettingsIntegrationTests: XCTestCase {
             let router = URLRouter()
             let menuController = MenuBarController(onOpenSettings: {}, onRescanBrowsers: {}, onHelpSetDefaultBrowser: {},
                 onOpenAbout: {}, onShowWelcomeGuide: {}, routingPreferencesStore: fixture.routing,
-                appLanguageStore: fixture.language, router: router, activator: ImmediateTestActivator(), onQuit: {})
+                appLanguageStore: fixture.language, updateChecker: makeTestUpdateChecker(userDefaults: fixture.defaults), router: router, activator: ImmediateTestActivator(), onQuit: {})
             router.setHandler { coordinator.route($0) }
             let a = IncomingLink(url: try XCTUnwrap(URL(string: "https://first.example/original?x=1#anchor")))
             let b = IncomingLink(url: try XCTUnwrap(URL(string: "https://second.example/next")))
@@ -217,7 +286,8 @@ final class BrowserSettingsIntegrationTests: XCTestCase {
             browserRepository: fixture.repository, routingPreferencesStore: fixture.routing,
             appLanguageStore: fixture.language, launchAtLoginController: LaunchAtLoginController(service: fixture.launchService),
             defaultBrowserController: DefaultBrowserController(manager: fixture.defaultHandlers, bundleIdentifier: "test.eligo"),
-            applicationPresentationController: ApplicationPresentationController(application: BrowserTestApplication())
+            applicationPresentationController: ApplicationPresentationController(application: BrowserTestApplication()),
+            updateChecker: makeTestUpdateChecker(userDefaults: fixture.defaults)
         )
         controller.selectedSection = .rules
         controller.show()
@@ -229,6 +299,8 @@ final class BrowserSettingsIntegrationTests: XCTestCase {
         }
         func select(_ title: String, in popup: NSPopUpButton) throws {
             let menu = try XCTUnwrap(popup.menu)
+            // A rule row builds its destination menu when it opens.
+            NotificationCenter.default.post(name: NSPopUpButton.willPopUpNotification, object: popup)
             menu.update()
             let index = menu.indexOfItem(withTitle: title)
             XCTAssertGreaterThanOrEqual(index, 0)
@@ -249,6 +321,154 @@ final class BrowserSettingsIntegrationTests: XCTestCase {
         XCTAssertEqual(RoutingPreferencesStore(userDefaults: fixture.defaults).settings.rules.first { $0.id == rule.id }?.destinationID, new.id)
     }
 
+    func testRuleDestinationPopUpBuildsItsMenuWhenItOpens() async throws {
+        let fixture = try BrowserSettingsFixture()
+        defer { fixture.cleanup() }
+        let chrome = makeBrowser(name: "Google Chrome", bundleIdentifier: "com.google.Chrome")
+        try fixture.preferences.saveScannedBrowsers(fixture.repository.enabledBrowsers + [chrome], at: Date())
+        fixture.repository.refreshInstallations()
+        let catalog = DestinationCatalog(enabledBrowsers: fixture.repository.enabledBrowsers)
+        let saved = try XCTUnwrap(catalog.privateDestinations.first)
+        let other = try XCTUnwrap(catalog.normalDestinations.first)
+        let rule = DomainRule(matcher: try DomainMatcher(host: "lazy.example", includesSubdomains: false), destinationID: saved.id)
+        try fixture.routing.replace(with: RoutingSettings(scope: .allDomains, rules: [rule], alwaysShowChooser: false))
+        let controller = SettingsWindowController(
+            browserRepository: fixture.repository, routingPreferencesStore: fixture.routing,
+            appLanguageStore: fixture.language, launchAtLoginController: LaunchAtLoginController(service: fixture.launchService),
+            defaultBrowserController: DefaultBrowserController(manager: fixture.defaultHandlers, bundleIdentifier: "test.eligo"),
+            applicationPresentationController: ApplicationPresentationController(application: BrowserTestApplication()),
+            updateChecker: makeTestUpdateChecker(userDefaults: fixture.defaults)
+        )
+        controller.selectedSection = .rules
+        controller.show()
+        defer { controller.close() }
+        let root = try XCTUnwrap(controller.window?.contentView)
+        func rowPopUp() -> NSPopUpButton? {
+            descendants(of: root).compactMap { $0 as? NSPopUpButton }.first { $0.selectedItem?.representedObject is OpenDestinationID }
+        }
+        try await waitForSettingsUI { rowPopUp() != nil }
+        let popup = try XCTUnwrap(rowPopUp())
+        let menu = try XCTUnwrap(popup.menu)
+        let delegate = try XCTUnwrap(menu.delegate)
+
+        // Closed: only the saved destination, announced like the Picker it replaced.
+        XCTAssertEqual(popup.itemTitles, [saved.browser.name])
+        XCTAssertNotNil(popup.selectedItem?.image)
+        XCTAssertEqual(popup.cell?.accessibilityLabel(), "Open Destination, Destination for lazy.example")
+        XCTAssertEqual(popup.cell?.accessibilityValue() as? String, "Google Chrome Private")
+        // The Picker offered only Press; AppKit's Show Menu would open the one-item menu as it is.
+        XCTAssertEqual(popup.cell?.accessibilityActionNames(), [.press])
+
+        // Opening lists every destination; an update while it is open leaves the menu alone.
+        NotificationCenter.default.post(name: NSPopUpButton.willPopUpNotification, object: popup)
+        delegate.menuWillOpen?(menu)
+        let expected = catalog.normalDestinations.map(\.browser.name) + [""] + catalog.privateDestinations.map(\.browser.name)
+        XCTAssertEqual(popup.itemTitles, expected)
+        XCTAssertEqual(popup.selectedItem?.toolTip, "Google Chrome Private")
+        fixture.language.select(.simplifiedChinese)
+        try await waitForSettingsUI { controller.window?.title == fixture.language.text("Eligo Settings") }
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertEqual(popup.itemTitles, expected)
+        delegate.menuDidClose?(menu)
+        try await waitForSettingsUI { popup.numberOfItems == 1 }
+        XCTAssertEqual(popup.cell?.accessibilityValue() as? String, saved.displayName(using: fixture.language))
+
+        // Choosing saves the destination and collapses the menu onto it.
+        NotificationCenter.default.post(name: NSPopUpButton.willPopUpNotification, object: popup)
+        menu.performActionForItem(at: try XCTUnwrap(expected.firstIndex(of: other.browser.name)))
+        try await waitForSettingsUI { popup.itemTitles == [other.browser.name] }
+        XCTAssertEqual(RoutingPreferencesStore(userDefaults: fixture.defaults).settings.rules.first?.destinationID, other.id)
+
+        // With keyboard focus the menu is whole, so a typed name can select from it unopened.
+        let window = try XCTUnwrap(popup.window)
+        XCTAssertTrue(window.makeFirstResponder(popup))
+        try await waitForSettingsUI { popup.itemTitles == expected }
+        XCTAssertEqual(popup.titleOfSelectedItem, other.browser.name)
+        XCTAssertTrue(window.makeFirstResponder(nil))
+        try await waitForSettingsUI { popup.itemTitles == [other.browser.name] }
+    }
+
+    func testRuleDestinationPopUpRefusesADestinationWithdrawnWhileItsMenuIsOpen() async throws {
+        let fixture = try BrowserSettingsFixture()
+        defer { fixture.cleanup() }
+        let browsers = fixture.repository.enabledBrowsers
+        let kept = OpenDestination(browser: browsers[0], mode: .normal)
+        let withdrawn = OpenDestination(browser: browsers[1], mode: .normal)
+        let rule = DomainRule(matcher: try DomainMatcher(host: "open.example", includesSubdomains: false), destinationID: kept.id)
+        let witness = DomainRule(matcher: try DomainMatcher(host: "witness.example", includesSubdomains: false), destinationID: withdrawn.id)
+        try fixture.routing.replace(with: RoutingSettings(scope: .allDomains, rules: [rule, witness], alwaysShowChooser: false))
+        let controller = SettingsWindowController(
+            browserRepository: fixture.repository, routingPreferencesStore: fixture.routing,
+            appLanguageStore: fixture.language, launchAtLoginController: LaunchAtLoginController(service: fixture.launchService),
+            defaultBrowserController: DefaultBrowserController(manager: fixture.defaultHandlers, bundleIdentifier: "test.eligo"),
+            applicationPresentationController: ApplicationPresentationController(application: BrowserTestApplication()),
+            updateChecker: makeTestUpdateChecker(userDefaults: fixture.defaults)
+        )
+        controller.selectedSection = .rules
+        controller.show()
+        defer { controller.close() }
+        let root = try XCTUnwrap(controller.window?.contentView)
+        func rowPopUp(showing title: String) -> NSPopUpButton? {
+            descendants(of: root).compactMap { $0 as? NSPopUpButton }
+                .first { $0.selectedItem?.representedObject is OpenDestinationID && $0.titleOfSelectedItem == title }
+        }
+        try await waitForSettingsUI { rowPopUp(showing: kept.browser.name) != nil }
+        let popup = try XCTUnwrap(rowPopUp(showing: kept.browser.name))
+        let menu = try XCTUnwrap(popup.menu)
+        NotificationCenter.default.post(name: NSPopUpButton.willPopUpNotification, object: popup)
+        menu.delegate?.menuWillOpen?(menu)
+
+        XCTAssertTrue(fixture.repository.setEnabled(false, for: withdrawn.browser.id).wasAccepted)
+        // The other row shows that the withdrawal reached the list; the open menu still offers it.
+        try await waitForSettingsUI { rowPopUp(showing: "\(withdrawn.browser.name) (unavailable)") != nil }
+        menu.performActionForItem(at: try XCTUnwrap(menu.items.firstIndex { $0.title == withdrawn.browser.name }))
+        menu.delegate?.menuDidClose?(menu)
+        try await waitForSettingsUI { popup.itemTitles == [kept.browser.name] }
+        XCTAssertEqual(RoutingPreferencesStore(userDefaults: fixture.defaults).settings.rules.first?.destinationID, kept.id)
+    }
+
+    func testRuleDestinationPopUpsFollowRulesChangedElsewhere() async throws {
+        let fixture = try BrowserSettingsFixture()
+        defer { fixture.cleanup() }
+        let browsers = fixture.repository.enabledBrowsers
+        let a = OpenDestination(browser: browsers[0], mode: .normal)
+        let b = OpenDestination(browser: browsers[1], mode: .normal)
+        let first = DomainRule(matcher: try DomainMatcher(host: "first.example", includesSubdomains: false), destinationID: a.id)
+        let second = DomainRule(matcher: try DomainMatcher(host: "second.example", includesSubdomains: false), destinationID: a.id)
+        try fixture.routing.replace(with: RoutingSettings(scope: .allDomains, rules: [first, second], alwaysShowChooser: false))
+        let controller = SettingsWindowController(
+            browserRepository: fixture.repository, routingPreferencesStore: fixture.routing,
+            appLanguageStore: fixture.language, launchAtLoginController: LaunchAtLoginController(service: fixture.launchService),
+            defaultBrowserController: DefaultBrowserController(manager: fixture.defaultHandlers, bundleIdentifier: "test.eligo"),
+            applicationPresentationController: ApplicationPresentationController(application: BrowserTestApplication()),
+            updateChecker: makeTestUpdateChecker(userDefaults: fixture.defaults)
+        )
+        controller.selectedSection = .rules
+        controller.show()
+        defer { controller.close() }
+        let root = try XCTUnwrap(controller.window?.contentView)
+        // Each row's pop-up, top row first, as "<rule host> -> <shown destination>".
+        func rows() -> [String] {
+            descendants(of: root).compactMap { $0 as? NSPopUpButton }
+                .filter { $0.selectedItem?.representedObject is OpenDestinationID }
+                .sorted { $0.convert($0.bounds, to: nil).maxY > $1.convert($1.bounds, to: nil).maxY }
+                .map { popup in
+                    let label = popup.cell?.accessibilityLabel() ?? ""
+                    return "\(label.replacingOccurrences(of: "Open Destination, Destination for ", with: "")) -> \(popup.titleOfSelectedItem ?? "")"
+                }
+        }
+        try await waitForSettingsUI { rows() == ["first.example -> A", "second.example -> A"] }
+
+        // The paths the rule editor, deletion and Add Rule end in.
+        try fixture.routingSettingsEditor.saveRule(
+            existingRuleID: second.id, host: "second.example", includesSubdomains: false, destinationID: b.id)
+        try await waitForSettingsUI { rows() == ["first.example -> A", "second.example -> B"] }
+        try fixture.routingSettingsEditor.deleteRules(withIDs: [first.id])
+        try await waitForSettingsUI { rows() == ["second.example -> B"] }
+        try fixture.routingSettingsEditor.createRule(host: "third.example", includesSubdomains: false, destinationID: a.id)
+        try await waitForSettingsUI { rows() == ["second.example -> B", "third.example -> A"] }
+    }
+
     func testGeneralRendersBrowserRepairWhenNoBrowserIsEnabled() async throws {
         let app = NSApplication.shared
         let enhancedUI = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
@@ -264,7 +484,8 @@ final class BrowserSettingsIntegrationTests: XCTestCase {
             browserRepository: fixture.repository, routingPreferencesStore: fixture.routing,
             appLanguageStore: fixture.language, launchAtLoginController: LaunchAtLoginController(service: fixture.launchService),
             defaultBrowserController: DefaultBrowserController(manager: fixture.defaultHandlers, bundleIdentifier: "test.eligo"),
-            applicationPresentationController: ApplicationPresentationController(application: BrowserTestApplication())
+            applicationPresentationController: ApplicationPresentationController(application: BrowserTestApplication()),
+            updateChecker: makeTestUpdateChecker(userDefaults: fixture.defaults)
         )
         controller.show()
         defer { controller.close() }
@@ -311,7 +532,8 @@ final class BrowserSettingsIntegrationTests: XCTestCase {
             browserRepository: fixture.repository, routingPreferencesStore: fixture.routing,
             appLanguageStore: fixture.language, launchAtLoginController: LaunchAtLoginController(service: fixture.launchService),
             defaultBrowserController: DefaultBrowserController(manager: fixture.defaultHandlers, bundleIdentifier: "test.eligo"),
-            applicationPresentationController: ApplicationPresentationController(application: BrowserTestApplication())
+            applicationPresentationController: ApplicationPresentationController(application: BrowserTestApplication()),
+            updateChecker: makeTestUpdateChecker(userDefaults: fixture.defaults)
         )
         controller.selectedSection = .browsers
         controller.show()
@@ -399,7 +621,8 @@ final class BrowserSettingsIntegrationTests: XCTestCase {
             setupGuideStore: SetupGuideStore(userDefaults: fixture.defaults), appLanguageStore: fixture.language,
             launchAtLoginController: LaunchAtLoginController(service: fixture.launchService),
             defaultBrowserController: DefaultBrowserController(manager: fixture.defaultHandlers, bundleIdentifier: "test.eligo"),
-            urlRouter: URLRouter(), replyToOpenOrPrint: { _, _ in XCTFail("Activation must not reply to a file event") }
+            urlRouter: URLRouter(), updateChecker: makeTestUpdateChecker(userDefaults: fixture.defaults),
+            replyToOpenOrPrint: { _, _ in XCTFail("Activation must not reply to a file event") }
         )
         // Invoke the production delegate event; never launch/register the actual app.
         delegate.applicationDidBecomeActive(Notification(name: NSApplication.didBecomeActiveNotification))
@@ -890,7 +1113,8 @@ final class BrowserSettingsIntegrationTests: XCTestCase {
                 appLanguageStore: fixture.language,
                 launchAtLoginController: LaunchAtLoginController(service: fixture.launchService),
                 defaultBrowserController: DefaultBrowserController(manager: fixture.defaultHandlers, bundleIdentifier: "test.eligo"),
-                applicationPresentationController: ApplicationPresentationController(application: BrowserTestApplication())
+                applicationPresentationController: ApplicationPresentationController(application: BrowserTestApplication()),
+                updateChecker: makeTestUpdateChecker(userDefaults: fixture.defaults)
             )
             let window = try XCTUnwrap(controller.window)
             defer { controller.close() }
@@ -1075,6 +1299,7 @@ private final class BrowserSettingsFixture {
             defaultBrowserController: DefaultBrowserController(manager: defaultHandlers, bundleIdentifier: "test.eligo"),
             domainRuleSession: DomainRuleSettingsSession(store: routing), sectionSelection: section,
             scopePresentation: ScopeEditorPresentation(),
+            updateChecker: makeTestUpdateChecker(userDefaults: defaults),
             browserAppPicker: picker
         )
     }

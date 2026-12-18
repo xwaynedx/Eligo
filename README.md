@@ -16,10 +16,12 @@ Eligo is a native macOS menu bar app that lets you choose which browser opens a 
 - Domain Rules and Routing Scope controls, with rule creation from Settings or the Browser Chooser.
 - Rule search, browser filters, and inline destination editing, with destinations grouped by Normal and Private mode.
 - Default-browser registration for HTTP and HTTPS.
+- Prebuilt App Download from GitHub Releases as a universal application ZIP.
+- Update Check in the menu bar, with optional automatic checks in General settings; Eligo only checks and prompts, and does not download or install updates.
 - Local HTML file handling.
 - Browser discovery, ordering, enablement, and custom browser apps.
 - English and Simplified Chinese UI.
-- Routing settings, language, and optional Launch at Login in General, with setup status and configuration recovery actions.
+- Routing settings, language, optional Launch at Login, and the Automatically Check for Updates setting in General, with setup status and configuration recovery actions.
 
 Private mode is verified on real hardware for Google Chrome, Brave Browser, Zen Browser, Helium, and stable Firefox. Chrome, Brave, and Helium have also passed cold/warm launches through the current Eligo app and Cookie-isolation checks. Microsoft Edge declares Private support; its real-device verification is deferred.
 
@@ -52,6 +54,12 @@ Requesting Private mode for a browser that does not support it plays an alert so
 
 The chooser initially selects the Normal destination of the most recently used browser from a successful manual selection. With Always Show Chooser enabled, a matching Domain Rule or Bypass Destination adds an icon beside its destination. The hint identifies the matched domain, browser, and mode; a bypass target is labeled as the out-of-scope default destination.
 
+### Deferring and returning to a link
+
+Clicking outside the Browser Chooser or a recovery panel defers the link instead of discarding it. The panel fades out and a brief menu-bar message says the link is still pending. Deferred links are listed newest first in the Eligo menu with their source where available. While another routing request is active, recall rows are unavailable; when no request is active, choosing a row starts routing that link again immediately.
+
+A recalled link never opens automatically: even when it matches a Domain Rule or the Bypass Destination, the user must choose a destination before the link opens. If delivery was uncertain before the link was deferred, the chooser shown after a menu recall warns that the link may already have been opened; continuing the original recovery flow directly does not repeat that warning. Esc remains the explicit discard gesture in the chooser, and recovery panels keep their Esc/Cancel discard behavior. Passive focus loss neither discards nor defers a link. Deferred links are session memory only and are cleared when Eligo quits.
+
 ### Creating and managing rules
 
 Choose Add Rule… in Settings → Rules, or Create rule for this site… (⌘Return) in the Browser Chooser. The chooser entry prefills the current domain and highlighted destination. After a successful save and editor dismissal, the original link opens once using the saved destination. Canceling the editor or closing Settings returns to the chooser for the original link; later links wait until that link has been handled.
@@ -67,17 +75,50 @@ Rules supports searching by domain or browser name, filtering by browser, and ch
 
 ### General settings
 
-Settings is divided into General, Browsers, and Rules. General brings together routing settings, language, and Launch at Login. Once setup is complete, it shows a compact ready status that can be expanded for details. If Eligo is no longer the default browser, no browser is available, or the saved configuration cannot be read, it shows the relevant setup or recovery action.
+Settings is divided into General, Browsers, and Rules. General brings together routing settings, language, Launch at Login, and Automatically Check for Updates. Once setup is complete, it shows a compact ready status that can be expanded for details. If Eligo is no longer the default browser, no browser is available, or the saved configuration cannot be read, it shows the relevant setup or recovery action.
 
 ## Requirements
 
-- macOS 15.0 or later.
-- Apple Silicon or Intel Mac.
+- macOS 15.0 or later. Real-device acceptance so far covers macOS 26.4 on Apple Silicon; macOS 15 support is built but has not passed real-device acceptance.
+- Apple Silicon or Intel Mac. Intel support is built but has not passed real-device acceptance.
 - At least one browser that handles HTTP or HTTPS links.
 
 ## Install
 
-Eligo is currently available only as source code. Building the app requires macOS 15 or later and a full Xcode installation with a Swift 6 toolchain. The build script compiles the app icon with `xcrun actool`, which the standalone Command Line Tools do not provide.
+### Download the prebuilt app
+
+1. Open [Releases](https://github.com/xwaynedx/Eligo/releases) and download `Eligo-<version>-macos-universal.zip` together with `Eligo-<version>-macos-universal.zip.sha256`. Put them in the same folder. The prebuilt app is a universal build for both Apple Silicon and Intel Macs.
+2. In that folder, open Terminal and run the following command, replacing `<version>` with the version you downloaded. Continue only when the file name is followed by `OK`.
+
+   ```sh
+   shasum -a 256 -c Eligo-<version>-macos-universal.zip.sha256
+   ```
+
+### First installation
+
+The app is currently ad-hoc signed and not notarized by Apple.
+
+1. Open the ZIP, drag the extracted Eligo into Applications, and open it from there.
+2. If macOS says it cannot open Eligo because Apple cannot check it for malicious software, choose **Done**, not **Move to Trash**.
+3. Open System Settings → Privacy & Security, find Eligo, choose **Open Anyway**, confirm in the follow-up dialog, and authenticate when macOS asks.
+4. Open About Eligo from the menu bar and confirm the version and build number.
+
+After installation, open Settings from the Eligo menu bar icon. In General, click **Set** in the **Default Browser** card. If macOS asks which browser to use, confirm Eligo as the default for HTTP and HTTPS links. You can also choose Eligo in System Settings → Desktop & Dock → Default web browser.
+
+### Upgrade
+
+Eligo has no Dock icon. Replacing the file alone leaves the old version running.
+
+1. Quit Eligo from the menu bar.
+2. Replace the old Eligo in Applications with the newly downloaded and extracted Eligo.
+3. Reopen Eligo. In the macOS 26.4 upgrade test, each newly downloaded version had to be allowed again; if macOS blocks it, follow steps 2–3 in First installation.
+4. Open About Eligo and confirm the version number.
+
+In the macOS 26.4 replacement test, settings (including rules), the browser list, default-browser registration, and Launch at Login were preserved. Launch at Login did not need to be turned on again or approved again.
+
+### Build from source
+
+Building the app requires macOS 15 or later and a full Xcode installation with a Swift 6 toolchain. The build script compiles the app icon with `xcrun actool`, which the standalone Command Line Tools do not provide.
 
 1. Clone this repository and enter it:
 
@@ -94,7 +135,9 @@ Eligo is currently available only as source code. Building the app requires macO
 
    The script ad-hoc signs the bundle and replaces `/Applications/Eligo.app`.
 
-3. Open Settings from the Eligo menu bar icon. In General, click **Set** in the **Default Browser** card. If macOS asks which browser to use, confirm Eligo as the default for HTTP and HTTPS links. You can also choose Eligo in System Settings → Desktop & Dock → Default web browser.
+## Update Check
+
+Choose **Check for Updates…** in the Eligo menu to check manually. **Automatically Check for Updates** is in Settings → General and is off by default. Automatic checks usually run at most once a day and only query the latest public release. Eligo does not download or install updates. See [docs/privacy.md](docs/privacy.md) for the network request details.
 
 ## Development
 
@@ -115,11 +158,11 @@ To use the built bundle in place, set `INSTALL_DIR="$PWD/dist"`. The build step 
 
 ## Release
 
-See the [changelog](CHANGELOG.md) for release contents and [release guide](docs/releasing.md) for the source release process and later Developer ID signing and notarization.
+See the [changelog](CHANGELOG.md) for release contents and the [release guide](docs/releasing.md) for the release process, including prebuilt application ZIPs and the later Developer ID signing and notarization path.
 
 ## Privacy
 
-Eligo does not use accounts, analytics, remote telemetry, or a network service. URLs are passed to the browser selected by the user, and preferences are stored locally on the Mac. See [docs/privacy.md](docs/privacy.md).
+Eligo does not use accounts, analytics, or remote telemetry. URLs are passed to the browser selected by the user, and preferences are stored locally on the Mac. Update Check requests go directly from Eligo to GitHub. Opening the release page or downloading the application ZIP in a browser also connects directly to GitHub, not a developer server. See [docs/privacy.md](docs/privacy.md).
 
 ## Support
 

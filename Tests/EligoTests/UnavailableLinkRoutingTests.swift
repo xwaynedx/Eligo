@@ -227,6 +227,56 @@ final class UnavailableLinkRoutingTests: XCTestCase {
         XCTAssertEqual(fixture.completed, 1)
     }
 
+    func testExplicitDecisionRequiredDoesNotWaitForAnUnavailableRuleTargetWhenAlternativesExist() async throws {
+        let fixture = try DiscoveryRoutingFixture(healthyOther: true)
+        defer { fixture.cleanup() }
+        try fixture.saveRule(mode: .privateBrowsing)
+        try fixture.removeOldExecutable()
+        let request = RoutingRequest(link: fixture.link, explicitDecisionRequired: true) { fixture.completed += 1 }
+
+        let task = fixture.coordinator.route(request)
+        await waitForBrowserCondition { fixture.chooser.presentations == 1 || !fixture.clock.scheduled.isEmpty }
+
+        XCTAssertEqual(fixture.chooser.presentations, 1)
+        if fixture.chooser.presentations == 1 { await task.value }
+        XCTAssertFalse(fixture.chooser.destinations.isEmpty)
+        XCTAssertTrue(fixture.clock.scheduled.isEmpty, "A forced chooser does not need the unavailable automatic-open target")
+        XCTAssertTrue(fixture.launcher.opened.isEmpty)
+    }
+
+    func testExplicitDecisionRequiredSurvivesScanTimeoutAndSuccessfulRescan() async throws {
+        let fixture = try DiscoveryRoutingFixture(discoveries: [false, true])
+        defer { fixture.cleanup() }
+        try fixture.saveRule(mode: .privateBrowsing)
+        try fixture.removeOldExecutable()
+        let request = RoutingRequest(link: fixture.link.markingMayHaveBeenOpened(), explicitDecisionRequired: true) { fixture.completed += 1 }
+        let first = fixture.coordinator.route(request)
+        await waitForBrowserCondition { fixture.scanner.scanCount == 1 }
+        fixture.scanner.finish(0)
+        await first.value
+        XCTAssertEqual(fixture.chooser.primary?.title, "Rescan")
+        XCTAssertTrue(fixture.chooser.recoveryMayHaveBeenOpened)
+        fixture.chooser.primary?.perform()
+        await waitForBrowserCondition { fixture.scanner.scanCount == 2 }
+        await waitForBrowserCondition { fixture.clock.scheduled.contains { !fixture.clock.cancelled.contains($0.id) } }
+        fixture.clock.advance(to: 2)
+        await waitForBrowserCondition { fixture.chooser.rescan != nil }
+        XCTAssertEqual(fixture.chooser.presentations, 1)
+        XCTAssertTrue(fixture.chooser.presentedMayHaveBeenOpened)
+
+        fixture.chooser.rescan?()
+        await waitForBrowserCondition { fixture.clock.scheduled.contains { !fixture.clock.cancelled.contains($0.id) } }
+        fixture.scanner.finish(1)
+        await waitForBrowserCondition { fixture.chooser.presentations == 2 || !fixture.launcher.opened.isEmpty }
+
+        XCTAssertTrue(fixture.launcher.opened.isEmpty, "A successful rescan must not consume Explicit Decision Required")
+        XCTAssertEqual(fixture.chooser.presentations, 2)
+        XCTAssertTrue(fixture.chooser.presentedMayHaveBeenOpened)
+        fixture.chooser.selection?(OpenDestination(browser: fixture.replacement, mode: .privateBrowsing))
+        XCTAssertEqual(fixture.launcher.opened.map(\.id), [OpenDestinationID(browserID: fixture.old.id, mode: .privateBrowsing)])
+        XCTAssertEqual(fixture.completed, 1)
+    }
+
     func testWaitingKeepsOriginalRuleTargetButHonorsCurrentAlwaysShowChooser() async throws {
         for alwaysShow in [false, true] {
             let fixture = try DiscoveryRoutingFixture(healthyOther: true)
@@ -570,13 +620,16 @@ private final class DiscoveryChooser: BrowserChoosing {
     var cancel: (@MainActor @Sendable () -> Void)?
     var message: String?
     var presentations = 0
+    var presentedMayHaveBeenOpened = false
+    var recoveryMayHaveBeenOpened = false
 
     var isInFront = true
     func bringToFront() { isInFront = true }
     var rescan: (() -> Void)?
 
-    func present(link: IncomingLink, destinations: [OpenDestination], recentBrowserID: Browser.ID?, routingHint: ChooserRoutingHint?, onRescan: (() -> Void)?, onCreateRule: ((String, OpenDestination) -> Void)?, completion: @escaping (OpenDestination?) -> Void) {
+    func present(link: IncomingLink, destinations: [OpenDestination], recentBrowserID: Browser.ID?, routingHint: ChooserRoutingHint?, showsMayHaveBeenOpenedWarning: Bool, onRescan: (() -> Void)?, onCreateRule: ((String, OpenDestination) -> Void)?, completion: @escaping (OpenDestination?) -> Void) {
         self.destinations = destinations
+        presentedMayHaveBeenOpened = link.mayHaveBeenOpened
         rescan = onRescan
         selection = completion
         presentations += 1
@@ -585,6 +638,7 @@ private final class DiscoveryChooser: BrowserChoosing {
     func presentRecovery(link: IncomingLink, message: String, actions: [ChooserRecoveryAction], copyAndOpenSettings: ChooserRecoveryAction,
                          onCancel: @escaping @MainActor @Sendable () -> Void) {
         self.message = message
+        recoveryMayHaveBeenOpened = link.mayHaveBeenOpened
         let buttons = actions + [copyAndOpenSettings]
         primary = buttons.first
         secondary = buttons.dropFirst().first

@@ -17,6 +17,7 @@ struct GeneralSettingsView: View, AppLocalizing {
     let onSetAlwaysShowChooser: (Bool) -> Void
     @ObservedObject var appLanguageStore: AppLanguageStore
     @ObservedObject var launchAtLoginController: LaunchAtLoginController
+    @ObservedObject var updateChecker: UpdateChecker
     @State private var showsSetupDetails = false
 
     var showsSetupRepair: Bool {
@@ -142,6 +143,8 @@ struct GeneralSettingsView: View, AppLocalizing {
                     LanguageSettingsView(appLanguageStore: appLanguageStore)
                     Divider()
                     launchAtLoginStep
+                    Divider()
+                    AutomaticUpdateCheckStep(appLanguageStore: appLanguageStore, updateChecker: updateChecker)
                 }
                 .padding(12)
                 .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
@@ -189,6 +192,31 @@ private struct DefaultBrowserSummaryView: View {
             }
 
         }
+    }
+}
+
+private struct AutomaticUpdateCheckStep: View {
+    @ObservedObject var appLanguageStore: AppLanguageStore
+    @ObservedObject var updateChecker: UpdateChecker
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle(
+                appLanguageStore.text("Automatically Check for Updates"),
+                isOn: Binding(
+                    get: { updateChecker.automaticChecksEnabled },
+                    set: { enabled in
+                        updateChecker.userToggledAutomaticChecks(enabled: enabled)
+                    }
+                )
+            )
+
+            Text(appLanguageStore.text("Eligo checks when the chooser or a window is visible, at most once a day. It only queries the latest version number and does not download or install anything."))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .topLeading)
     }
 }
 
