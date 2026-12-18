@@ -15,10 +15,18 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private let rescanBrowsersItem: NSMenuItem
     private let helpSetDefaultBrowserItem: NSMenuItem
     private let aboutItem: NSMenuItem
+    private let checkForUpdatesItem: NSMenuItem
+    private let updateAvailableItem: NSMenuItem
     private let showWelcomeGuideItem: NSMenuItem
     private let quitItem: NSMenuItem
+    private let updateChecker: UpdateChecker
+    private let urlOpener: (URL) -> Void
+    private var isUpdateCheckInFlight = false
+    private var currentKnownUpdate: KnownUpdate?
+    private var updateAvailableItemInMenu = false
     private var settingsCancellable: AnyCancellable?
     private var languageCancellable: AnyCancellable?
+    private var updateCheckerCancellables: Set<AnyCancellable> = []
     private var confirmationPopover: NSPopover?
 
     init(
@@ -29,19 +37,25 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         onShowWelcomeGuide: @escaping () -> Void,
         routingPreferencesStore: RoutingPreferencesStore,
         appLanguageStore: AppLanguageStore,
+        updateChecker: UpdateChecker,
         router: URLRouter, activator: any ApplicationActivating,
+        urlOpener: @escaping (URL) -> Void = { NSWorkspace.shared.open($0) },
         onQuit: @escaping () -> Void
     ) {
         self.router = router
         self.activator = activator
         self.routingPreferencesStore = routingPreferencesStore
         self.appLanguageStore = appLanguageStore
+        self.updateChecker = updateChecker
+        self.urlOpener = urlOpener
         statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         settingsItem = MenuActionItem(title: appLanguageStore.text("Settings"), actionHandler: onOpenSettings)
         alwaysShowChooserItem = NSMenuItem(title: appLanguageStore.text("Always Show Chooser"), action: nil, keyEquivalent: "")
         rescanBrowsersItem = MenuActionItem(title: appLanguageStore.text("Rescan Browsers"), actionHandler: onRescanBrowsers)
         helpSetDefaultBrowserItem = MenuActionItem(title: appLanguageStore.text("Help Set Default Browser"), actionHandler: onHelpSetDefaultBrowser)
         aboutItem = MenuActionItem(title: appLanguageStore.text("About Eligo"), actionHandler: onOpenAbout)
+        checkForUpdatesItem = NSMenuItem(title: appLanguageStore.text("Check for Updates…"), action: nil, keyEquivalent: "")
+        updateAvailableItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
         showWelcomeGuideItem = MenuActionItem(title: appLanguageStore.text("Show Welcome Guide"), actionHandler: onShowWelcomeGuide)
         quitItem = MenuActionItem(title: appLanguageStore.text("Quit"), actionHandler: onQuit)
 
@@ -54,6 +68,11 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         menu.addItem(rescanBrowsersItem)
         menu.addItem(helpSetDefaultBrowserItem)
         menu.addItem(aboutItem)
+        menu.addItem(checkForUpdatesItem)
+        checkForUpdatesItem.target = self
+        checkForUpdatesItem.action = #selector(checkForUpdatesManually)
+        updateAvailableItem.target = self
+        updateAvailableItem.action = #selector(openDownloadPage)
         menu.addItem(showWelcomeGuideItem)
         menu.addItem(.separator())
         menu.addItem(quitItem)
@@ -61,6 +80,21 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         router.stateChanged = { [weak self, weak menu] in
             if let menu { self?.updatePendingItems(in: menu) }
         }
+
+        isUpdateCheckInFlight = updateChecker.lastCheckResult == .checking
+        currentKnownUpdate = updateChecker.knownUpdate
+        refreshUpdateMenuItems()
+
+        updateChecker.$lastCheckResult.sink { [weak self] result in
+            // @Published fires before the property updates, so the emitted
+            // value is the fresh one; store it before re-rendering.
+            self?.isUpdateCheckInFlight = result == .checking
+            self?.refreshUpdateMenuItems()
+        }.store(in: &updateCheckerCancellables)
+        updateChecker.$knownUpdate.sink { [weak self] update in
+            self?.currentKnownUpdate = update
+            self?.refreshUpdateMenuItems()
+        }.store(in: &updateCheckerCancellables)
 
         settingsCancellable = routingPreferencesStore.$settings.sink { [weak self] settings in
             self?.updateAlwaysShowChooserState(isEnabled: settings.alwaysShowChooser)
@@ -75,6 +109,14 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
     func menuNeedsUpdate(_ menu: NSMenu) { updatePendingItems(in: menu) }
 
+    @objc func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
+        if menuItem === checkForUpdatesItem { return !isUpdateCheckInFlight }
+        if let deferredID = menuItem.representedObject as? DeferredID {
+            return router.activeRequestID == nil && router.deferredLinkStore.contains(deferredID)
+        }
+        return true
+    }
+
     func isStatusItemClick(_ event: NSEvent) -> Bool {
         guard let button = statusItem.button, let window = button.window else { return false }
         if event.window === window { return true }
@@ -82,12 +124,18 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         return event.window == nil && rect.contains(event.locationInWindow)
     }
 
-    private func updatePendingItems(in menu: NSMenu) {
+    private func updatePendingItems(in menu: NSMenu, language pendingLanguage: AppLanguage? = nil) {
+        let language = pendingLanguage ?? appLanguageStore.language
         pendingItems.forEach { menu.removeItem($0) }
         pendingItems.removeAll()
-        if router.pendingCount > 0 {
-            let title = router.pendingCount == 1 ? appLanguageStore.text("1 link waiting")
-                : appLanguageStore.format("%ld links waiting", router.pendingCount)
+        let deferredLinks = router.deferredLinkStore.items
+        var waitingCount = router.pendingCount + deferredLinks.count
+        if let phase = router.phase, case let .awaitingUser(context) = phase, !context.isInFront() {
+            waitingCount += 1
+        }
+        if waitingCount > 0 {
+            let title = waitingCount == 1 ? appLanguageStore.text("1 link waiting", for: language)
+                : String(format: appLanguageStore.text("%ld links waiting", for: language), waitingCount)
             let count = NSMenuItem(title: title, action: nil, keyEquivalent: "")
             count.isEnabled = false
             pendingItems.append(count)
@@ -95,21 +143,77 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         if let id = router.activeRequestID {
             switch router.phase {
             case let .awaitingUser(context) where !context.isInFront():
-                pendingItems.append(MenuActionItem(title: appLanguageStore.text("Return to Pending Link")) { [weak router] in
+                pendingItems.append(MenuActionItem(title: appLanguageStore.text("Return to Pending Link", for: language)) { [weak router] in
                     guard router?.activeRequestID == id, case let .awaitingUser(current) = router?.phase,
                           current === context, !context.isInFront() else { return }
                     context.bringToFront()
                 })
             case let .settlingActivation(token):
-                pendingItems.append(MenuActionItem(title: appLanguageStore.text("Stop Waiting for Browser Activation and Continue")) { [weak self] in
+                pendingItems.append(MenuActionItem(title: appLanguageStore.text("Stop Waiting for Browser Activation and Continue", for: language)) { [weak self] in
                     guard let self, router.activeRequestID == id, case .settlingActivation(token) = router.phase else { return }
                     activator.releaseManually(token: token)
                 })
             default: break
             }
         }
+        if !deferredLinks.isEmpty {
+            let hostCounts = deferredLinks.reduce(into: [String: Int]()) { counts, deferred in
+                guard !deferred.link.url.isFileURL else { return }
+                counts[deferredHost(for: deferred.link.url), default: 0] += 1
+            }
+            for deferred in deferredLinks {
+                let includePath = !deferred.link.url.isFileURL && hostCounts[deferredHost(for: deferred.link.url)] != 1
+                let item = NSMenuItem(
+                    title: deferredMenuTitle(for: deferred.link, includePath: includePath, language: language),
+                    action: #selector(recallDeferredLink(_:)), keyEquivalent: ""
+                )
+                item.target = self
+                item.representedObject = deferred.id
+                item.toolTip = deferred.link.url.absoluteString
+                item.isEnabled = router.activeRequestID == nil
+                pendingItems.append(item)
+            }
+            let boundary = NSMenuItem(title: appLanguageStore.text("Deferred links are cleared when Eligo quits.", for: language), action: nil, keyEquivalent: "")
+            boundary.isEnabled = false
+            pendingItems.append(boundary)
+        }
         if !pendingItems.isEmpty { pendingItems.append(.separator()) }
         for (index, item) in pendingItems.enumerated() { menu.insertItem(item, at: index) }
+    }
+
+    private func deferredMenuTitle(for link: IncomingLink, includePath: Bool, language: AppLanguage) -> String {
+        if link.url.isFileURL {
+            let filename = link.url.lastPathComponent.isEmpty ? appLanguageStore.text("Local file", for: language) : link.url.lastPathComponent
+            return "\(filename) — \(appLanguageStore.text("Local file", for: language))"
+        }
+        var identity = deferredHost(for: link.url)
+        if includePath {
+            identity += truncatedURLDetail(for: link.url)
+        }
+        return "\(identity) — \(deferredSourceText(for: link, language: language))"
+    }
+
+    private func deferredHost(for url: URL) -> String {
+        url.host ?? url.absoluteString
+    }
+
+    private func deferredSourceText(for link: IncomingLink, language: AppLanguage) -> String {
+        if link.url.isFileURL { return appLanguageStore.text("Local file", for: language) }
+        if case let .app(sender) = link.source { return sender.name }
+        return appLanguageStore.text("Unknown source", for: language)
+    }
+
+    private func truncatedURLDetail(for url: URL) -> String {
+        var detail = url.path == "/" ? "" : url.path
+        if let query = url.query, !query.isEmpty { detail += "?" + query }
+        if let fragment = url.fragment, !fragment.isEmpty { detail += "#" + fragment }
+        guard detail.count > 40 else { return detail }
+        return String(detail.prefix(18)) + "…" + String(detail.suffix(18))
+    }
+
+    @objc private func recallDeferredLink(_ sender: NSMenuItem) {
+        guard let deferredID = sender.representedObject as? DeferredID else { return }
+        _ = router.recallDeferredLink(id: deferredID)
     }
 
     @objc private func toggleAlwaysShowChooser() {
@@ -123,6 +227,98 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         }
     }
 
+    @objc private func checkForUpdatesManually() {
+        Task {
+            let result = await updateChecker.performCheck(trigger: .manual)
+            showUpdateCheckResult(result)
+        }
+    }
+
+    @objc private func openDownloadPage() {
+        guard let url = updateChecker.knownUpdate?.releasePageURL else { return }
+        urlOpener(url)
+    }
+
+    private func refreshUpdateMenuItems(for language: AppLanguage? = nil) {
+        let language = language ?? appLanguageStore.language
+        checkForUpdatesItem.isEnabled = !isUpdateCheckInFlight
+        checkForUpdatesItem.title = appLanguageStore.text(
+            isUpdateCheckInFlight ? "Checking for Updates…" : "Check for Updates…",
+            for: language
+        )
+        if let update = currentKnownUpdate {
+            updateAvailableItem.title = String(
+                format: appLanguageStore.text("Update Available: %@…", for: language),
+                update.displayVersion
+            )
+            if !updateAvailableItemInMenu {
+                menu.insertItem(updateAvailableItem, at: menu.index(of: checkForUpdatesItem))
+                updateAvailableItemInMenu = true
+            }
+        } else if updateAvailableItemInMenu {
+            menu.removeItem(updateAvailableItem)
+            updateAvailableItemInMenu = false
+        }
+    }
+
+    private func showUpdateCheckResult(_ result: UpdateCheckResult) {
+        guard let text = updateCheckResultMessage(for: result) else { return }
+        showTransientConfirmation(text)
+    }
+
+    /// The transient result line shown under the menu bar icon after a manual
+    /// check. Returns nil for results that must not surface (idle, still
+    /// checking) and for an update-available result with no known update,
+    /// which the checker's state machine rules out.
+    ///
+    /// The rate-limit message deliberately carries no clock time or date:
+    /// retrying early is free (no request is sent while limited), so the
+    /// only information the user needs is "trying now is pointless". This
+    /// keeps the copy in the same real-elapsed-time domain as the limiter
+    /// itself — no calendar arithmetic, no DST edge cases.
+    func updateCheckResultMessage(for result: UpdateCheckResult, now: Date = Date()) -> String? {
+        switch result {
+        case .idle, .checking:
+            return nil
+        case .upToDate:
+            return appLanguageStore.text("Eligo is up to date")
+        case .updateAvailable:
+            guard let update = updateChecker.knownUpdate else { return nil }
+            return appLanguageStore.format("Update available: %@", update.displayVersion)
+        case .releaseUnavailable:
+            return appLanguageStore.text("No release information available")
+        case let .rateLimited(retryAt):
+            // A past or exactly-due retry time means the local wait is over
+            // (the server may send a stale time). It does not promise the
+            // next request will succeed.
+            guard retryAt > now else {
+                return appLanguageStore.text("Too many requests. Try again now.")
+            }
+            return appLanguageStore.text("Too many requests. Try again later.")
+        case let .failure(failure):
+            return appLanguageStore.format("Could not check for updates: %@", updateCheckFailureMessage(failure))
+        }
+    }
+
+    private func updateCheckFailureMessage(_ failure: UpdateCheckFailure) -> String {
+        switch failure {
+        case .networkUnavailable:
+            return appLanguageStore.text("network unavailable")
+        case .timeout:
+            return appLanguageStore.text("request timed out")
+        case .cancelled:
+            return appLanguageStore.text("cancelled")
+        case .invalidResponse:
+            return appLanguageStore.text("invalid response")
+        case let .serverError(statusCode):
+            return appLanguageStore.format("server error (%ld)", statusCode)
+        case let .unexpectedHTTPStatus(statusCode):
+            return appLanguageStore.format("unexpected HTTP status (%ld)", statusCode)
+        case .invalidCurrentVersion:
+            return appLanguageStore.text("invalid current version")
+        }
+    }
+
     private func updateAlwaysShowChooserState(isEnabled: Bool, language: AppLanguage? = nil) {
         alwaysShowChooserItem.state = isEnabled ? .on : .off
         statusItem.button?.image = EligoIcon.menuBarIcon(alwaysShowChooser: isEnabled)
@@ -133,14 +329,33 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     private func showToggleConfirmation(isEnabled: Bool) {
-        guard let button = statusItem.button else { return }
+        showTransientConfirmation(appLanguageStore.text(isEnabled ? "Always Show Chooser is On" : "Always Show Chooser is Off"))
+    }
 
-        let message = NSTextField(labelWithString: appLanguageStore.text(isEnabled ? "Always Show Chooser is On" : "Always Show Chooser is Off"))
+    func showDeferredLinkFeedback() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, let button = statusItem.button else { return }
+            let text = appLanguageStore.text("Link still pending — return to it from the Eligo menu")
+            showTransientConfirmation(text)
+            NSAccessibility.post(element: button, notification: .announcementRequested,
+                                 userInfo: [.announcement: text, .priority: NSAccessibilityPriorityLevel.high.rawValue])
+        }
+    }
+
+    private func showTransientConfirmation(_ text: String) {
+        guard let button = statusItem.button else { return }
+        confirmationPopover?.close()
+
+        let message = NSTextField(labelWithString: text)
         message.font = .systemFont(ofSize: 12, weight: .medium)
         message.textColor = .labelColor
+        message.lineBreakMode = .byWordWrapping
+        message.maximumNumberOfLines = 2
+        message.preferredMaxLayoutWidth = 206
         message.translatesAutoresizingMaskIntoConstraints = false
 
-        let contentView = NSView(frame: NSRect(x: 0, y: 0, width: 230, height: 38))
+        let contentSize = NSSize(width: 230, height: max(38, message.fittingSize.height + 14))
+        let contentView = NSView(frame: NSRect(origin: .zero, size: contentSize))
         contentView.addSubview(message)
         NSLayoutConstraint.activate([
             message.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 12),
@@ -163,6 +378,12 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         }
     }
 
+    /// Test-only access to the transient confirmation popover, so tests can
+    /// verify the result line shown after a manual update check.
+    var confirmationPopoverForTesting: NSPopover? {
+        confirmationPopover
+    }
+
     private func updateLocalizedMenuTitles(for language: AppLanguage) {
         settingsItem.title = appLanguageStore.text("Settings", for: language)
         alwaysShowChooserItem.title = appLanguageStore.text("Always Show Chooser", for: language)
@@ -175,6 +396,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             isEnabled: routingPreferencesStore.settings.alwaysShowChooser,
             language: language
         )
+        refreshUpdateMenuItems(for: language)
+        updatePendingItems(in: menu, language: language)
     }
 }
 

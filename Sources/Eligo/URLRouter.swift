@@ -26,7 +26,8 @@ enum RequestPhase {
 @MainActor
 final class RoutingRequest {
     let id: RequestID
-    let link: IncomingLink
+    private(set) var link: IncomingLink
+    let explicitDecisionRequired: Bool
     private(set) var phase: RequestPhase = .preparingScan
     private var completion: (@MainActor () -> Void)?
     private let phaseChanged: @MainActor () -> Void
@@ -34,12 +35,18 @@ final class RoutingRequest {
     var cancelWait: (() -> Void)?
     var finished: Bool { completion == nil }
 
-    init(id: RequestID = RequestID(), link: IncomingLink, phaseChanged: @escaping @MainActor () -> Void = {},
+    init(id: RequestID = RequestID(), link: IncomingLink, explicitDecisionRequired: Bool = false,
+         phaseChanged: @escaping @MainActor () -> Void = {},
          completion: @escaping @MainActor () -> Void) {
         self.id = id
         self.link = link
+        self.explicitDecisionRequired = explicitDecisionRequired
         self.phaseChanged = phaseChanged
         self.completion = completion
+    }
+
+    func markMayHaveBeenOpened() {
+        link = link.markingMayHaveBeenOpened()
     }
 
     func enter(_ phase: RequestPhase) {
@@ -75,6 +82,7 @@ final class RoutingRequest {
 final class URLRouter {
     typealias URLHandler = (RoutingRequest) -> Void
 
+    let deferredLinkStore: DeferredLinkStore
     private var pendingLinks: [IncomingLink] = []
     private var active: RoutingRequest?
     var activeRequestID: RequestID? { active?.id }
@@ -83,9 +91,28 @@ final class URLRouter {
     var stateChanged: (() -> Void)?
     private var handler: URLHandler?
 
+    init(deferredLinkStore: DeferredLinkStore = DeferredLinkStore()) {
+        self.deferredLinkStore = deferredLinkStore
+    }
+
     func setHandler(_ handler: URLHandler?) {
         self.handler = handler
         processNextIfNeeded()
+    }
+
+    @discardableResult
+    func deferLink(_ link: IncomingLink) -> DeferredLink {
+        let deferred = deferredLinkStore.add(link)
+        stateChanged?()
+        return deferred
+    }
+
+    @discardableResult
+    func recallDeferredLink(id: DeferredID) -> Bool {
+        guard active == nil, handler != nil, let deferred = deferredLinkStore.consume(id) else { return false }
+        start(deferred.link, explicitDecisionRequired: true)
+        stateChanged?()
+        return true
     }
 
     func route(_ link: IncomingLink) {
@@ -102,9 +129,14 @@ final class URLRouter {
     }
 
     private func processNextIfNeeded() {
-        guard active == nil, !pendingLinks.isEmpty, let handler else { return }
+        guard active == nil, !pendingLinks.isEmpty, handler != nil else { return }
+        start(pendingLinks.removeFirst(), explicitDecisionRequired: false)
+    }
+
+    private func start(_ link: IncomingLink, explicitDecisionRequired: Bool) {
+        guard let handler else { return }
         let id = RequestID()
-        let request = RoutingRequest(id: id, link: pendingLinks.removeFirst(), phaseChanged: { [weak self] in
+        let request = RoutingRequest(id: id, link: link, explicitDecisionRequired: explicitDecisionRequired, phaseChanged: { [weak self] in
             self?.stateChanged?()
         }) { [weak self] in self?.finishRequestIfNeeded(requestID: id) }
         active = request

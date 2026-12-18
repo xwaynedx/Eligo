@@ -10,6 +10,7 @@ protocol BrowserChoosing: AnyObject {
         destinations: [OpenDestination],
         recentBrowserID: Browser.ID?,
         routingHint: ChooserRoutingHint?,
+        showsMayHaveBeenOpenedWarning: Bool,
         onRescan: (() -> Void)?,
         onCreateRule: ((String, OpenDestination) -> Void)?,
         completion: @escaping (OpenDestination?) -> Void
@@ -87,7 +88,7 @@ final class LinkRoutingCoordinator {
                 let target: OpenDestinationID?
                 switch plan {
                 case .choose: target = nil
-                case let .open(id, _): target = settings.alwaysShowChooser ? nil : id
+                case let .open(id, _): target = settings.alwaysShowChooser || request.explicitDecisionRequired ? nil : id
                 }
                 if self.needsDiscovery(for: target), let scan = self.browserRepository.discoveryTask {
                     guard await self.waitForDiscovery(scan, request: request, recoveryPlan: plan) else { return }
@@ -131,7 +132,9 @@ final class LinkRoutingCoordinator {
             }
             switch plan {
             case .choose: presentBrowserChooser(for: request)
-            case let .open(id, _): open(request, destinationID: id, recordsManualSelection: false)
+            case let .open(id, _):
+                if request.explicitDecisionRequired { presentBrowserChooser(for: request) }
+                else { open(request, destinationID: id, recordsManualSelection: false) }
             }
         case let .allDisabled(suggestedBrowser):
             presentRecovery(
@@ -227,6 +230,7 @@ final class LinkRoutingCoordinator {
             link: request.link, destinations: destinations,
             recentBrowserID: browserRepository.recentBrowserIdentifier,
             routingHint: routingPolicy.chooserHint(for: request.link.url, settings: routingPreferencesStore.settings),
+            showsMayHaveBeenOpenedWarning: request.explicitDecisionRequired,
             onRescan: destinations.isEmpty ? rescanAction : nil, onCreateRule: createRule
         ) { [weak self] destination in
             guard request.isAwaiting(context) else { return }
@@ -307,6 +311,9 @@ final class LinkRoutingCoordinator {
     private func presentLaunchRecovery(for request: RoutingRequest, destination: OpenDestination,
                                        recordsManualSelection: Bool, unknown: UnknownDeliveryReason? = nil,
                                        termination: ProcessTerminationRecord? = nil) {
+        if unknown != nil {
+            request.markMayHaveBeenOpened()
+        }
         var message: String
         if let unknown {
             message = appLanguageStore.format(destination.mode == .privateBrowsing

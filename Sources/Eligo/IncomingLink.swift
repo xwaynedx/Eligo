@@ -10,9 +10,15 @@ struct IncomingLink: Equatable, Sendable {
     let url: URL
     /// `nil` for channels with no sender concept (local file opens); see `LinkSource`.
     let source: LinkSource?
+    let mayHaveBeenOpened: Bool
 
-    init(url: URL, source: LinkSource? = nil) {
+    init(url: URL, source: LinkSource? = nil, mayHaveBeenOpened: Bool = false) {
         self.url = url
         self.source = source
+        self.mayHaveBeenOpened = mayHaveBeenOpened
+    }
+
+    func markingMayHaveBeenOpened() -> IncomingLink {
+        IncomingLink(url: url, source: source, mayHaveBeenOpened: true)
     }
 }

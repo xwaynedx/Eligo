@@ -31,7 +31,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         appLanguageStore: AppLanguageStore,
         launchAtLoginController: LaunchAtLoginController,
         defaultBrowserController: DefaultBrowserController,
-        applicationPresentationController: ApplicationPresentationController
+        applicationPresentationController: ApplicationPresentationController,
+        updateChecker: UpdateChecker
     ) {
         self.browserRepository = browserRepository
         self.routingPreferencesStore = routingPreferencesStore
@@ -57,7 +58,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
                 defaultBrowserController: defaultBrowserController,
                 domainRuleSession: domainRuleSession,
                 sectionSelection: sectionSelection,
-                scopePresentation: scopePresentation
+                scopePresentation: scopePresentation,
+                updateChecker: updateChecker
             )
         )
         let window = NSWindow(contentViewController: hostingController)

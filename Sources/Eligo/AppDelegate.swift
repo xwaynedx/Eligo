@@ -11,8 +11,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let activator = NSRunningApplicationActivator()
     private let browserLauncher = BrowserLauncher()
     private let applicationPresentationController = ApplicationPresentationController()
+    private let updateChecker: UpdateChecker
     private lazy var chooserWindowController = ChooserWindowController(appLanguageStore: appLanguageStore, isStatusItemClick: { [weak self] in
         self?.menuBarController?.isStatusItemClick($0) == true
+    }, onDeferLink: { [weak self] link in
+        self?.urlRouter.deferLink(link)
+        self?.menuBarController?.showDeferredLinkFeedback()
     })
     private lazy var applicationMenuController = ApplicationMenuController(appLanguageStore: appLanguageStore)
     private let urlRouter: URLRouter
@@ -24,7 +28,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         appLanguageStore: appLanguageStore,
         launchAtLoginController: launchAtLoginController,
         defaultBrowserController: defaultBrowserController,
-        applicationPresentationController: applicationPresentationController
+        applicationPresentationController: applicationPresentationController,
+        updateChecker: updateChecker
     )
     private var aboutWindowController: AboutWindowController?
     private var welcomeWindowController: WelcomeWindowController?
@@ -53,6 +58,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         launchAtLoginController: LaunchAtLoginController = LaunchAtLoginController(),
         defaultBrowserController: DefaultBrowserController = DefaultBrowserController(),
         urlRouter: URLRouter = URLRouter(),
+        updateChecker: UpdateChecker = UpdateChecker(),
         replyToOpenOrPrint: @escaping (NSApplication, NSApplication.DelegateReply) -> Void = {
             $0.reply(toOpenOrPrint: $1)
         }
@@ -64,8 +70,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.launchAtLoginController = launchAtLoginController
         self.defaultBrowserController = defaultBrowserController
         self.urlRouter = urlRouter
+        self.updateChecker = updateChecker
         self.replyToOpenOrPrint = replyToOpenOrPrint
         super.init()
+    }
+
+    func applicationWillFinishLaunching(_ notification: Notification) {
+        // A cold launch can deliver Get URL before didFinishLaunching.
+        // URLRouter queues the link until installURLRouterHandler() runs.
+        installURLHandler()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -73,7 +86,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.applicationIconImage = EligoIcon.appIcon()
         applicationMenuController.install()
         LaunchServicesBrowserManager.registerCurrentApplication()
-        installURLHandler()
 
         aboutWindowController = AboutWindowController(appLanguageStore: appLanguageStore)
         welcomeWindowController = WelcomeWindowController(
@@ -99,6 +111,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             onShowWelcomeGuide: { [weak self] in self?.showWelcomeGuide() },
             routingPreferencesStore: routingPreferencesStore,
             appLanguageStore: appLanguageStore,
+            updateChecker: updateChecker,
             router: urlRouter, activator: activator,
             onQuit: {
                 NSApp.terminate(nil)
@@ -114,6 +127,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidBecomeActive(_ notification: Notification) {
         defaultBrowserController.applicationDidBecomeActive()
         browserRepository.refreshInstallations()
+        if updateChecker.shouldAutomaticallyCheckNow {
+            Task { await updateChecker.performCheck(trigger: .automatic) }
+        }
     }
 
     private func installURLHandler() {

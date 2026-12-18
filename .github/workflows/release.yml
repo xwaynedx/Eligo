@@ -1,0 +1,106 @@
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  validate:
+    if: ${{ !github.event.deleted && !github.event.forced }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Match tag to VERSION
+        id: version
+        run: |
+          version=$(python3 script/check-release-tag.py "$GITHUB_REF_NAME")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+
+      - name: Reject published releases before running CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 script/release-draft.py check
+
+  ci:
+    needs: validate
+    uses: ./.github/workflows/ci.yml
+
+  package:
+    needs: [validate, ci]
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      VERSION: ${{ needs.validate.outputs.version }}
+    outputs:
+      artifact: ${{ steps.artifact.outputs.artifact-id }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Build ad-hoc application ZIP
+        run: BUILD_NUMBER="$GITHUB_RUN_NUMBER" script/release.sh --adhoc
+
+      - name: Verify checksum and both architectures in the ZIP
+        working-directory: dist/release
+        run: |
+          zip="Eligo-$VERSION-macos-universal.zip"
+          test -s "$zip"
+          test -s "$zip.sha256"
+          shasum -a 256 -c "$zip.sha256"
+          ditto -x -k "$zip" "$RUNNER_TEMP/unpacked"
+          lipo "$RUNNER_TEMP/unpacked/Eligo.app/Contents/MacOS/Eligo" -verify_arch arm64 x86_64
+
+      - name: Pass verified files to the draft job
+        id: artifact
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: eligo-release-${{ github.run_attempt }}
+          path: |
+            dist/release/Eligo-${{ env.VERSION }}-macos-universal.zip
+            dist/release/Eligo-${{ env.VERSION }}-macos-universal.zip.sha256
+          if-no-files-found: error
+
+  upload:
+    needs: package
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+
+      - name: Download the package job's artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          artifact-ids: ${{ needs.package.outputs.artifact }}
+          merge-multiple: true
+          path: dist/release
+
+      - name: Create or reuse draft and verify uploaded assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 script/release-draft.py upload

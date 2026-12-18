@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 extension RoutingScopeCoverage {
@@ -232,21 +233,16 @@ private struct RuleRowView: View {
 
             Spacer()
 
-            Picker(appLanguageStore.text("Open Destination"), selection: Binding(
-                get: { rule.destinationID }, set: { onDestinationChange($0) }
-            )) {
-                if !destinations.contains(where: { $0.id == rule.destinationID }) {
-                    Text(unavailableDestinationTitle).tag(rule.destinationID)
-                }
-                OpenDestinationPickerOptions(
-                    destinations: destinations,
-                    appLanguageStore: appLanguageStore,
-                    tag: { $0 }
-                )
-            }
-            .labelsHidden()
+            RuleDestinationPopUp(
+                selection: rule.destinationID,
+                destinations: destinations,
+                unavailableTitle: unavailableDestinationTitle,
+                accessibilityLabel: appLanguageStore.text("Open Destination") + ", "
+                    + appLanguageStore.format("Destination for %@", rule.matcher.normalizedHost),
+                appLanguageStore: appLanguageStore,
+                onSelect: onDestinationChange
+            )
             .frame(width: 180)
-            .accessibilityLabel(appLanguageStore.format("Destination for %@", rule.matcher.normalizedHost))
             Button(appLanguageStore.text("Edit"), action: onEdit)
                 .controlSize(.small)
             Button(appLanguageStore.text("Delete"), role: .destructive, action: onDelete)
@@ -254,4 +250,176 @@ private struct RuleRowView: View {
         }
         .padding(.vertical, 3)
     }
+}
+
+/// The Open Destination pop-up of one rule row. Its whole menu is built when it opens or
+/// has keyboard focus; otherwise it holds only the saved destination. A SwiftUI Picker
+/// resolves every option of every row as the row appears, which dominated the cost of
+/// scrolling hundreds of rules.
+private struct RuleDestinationPopUp: NSViewRepresentable {
+    let selection: OpenDestinationID
+    let destinations: [OpenDestination]
+    let unavailableTitle: String
+    let accessibilityLabel: String
+    let appLanguageStore: AppLanguageStore
+    let onSelect: (OpenDestinationID) -> Void
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeNSView(context: Context) -> NSPopUpButton {
+        let button = RuleDestinationButton(frame: .zero, pullsDown: false)
+        (button.cell as? NSPopUpButtonCell)?.lineBreakMode = .byTruncatingTail
+        button.menu?.delegate = context.coordinator
+        button.coordinator = context.coordinator
+        context.coordinator.button = button
+        // Not menuNeedsUpdate: AppKit also sends that while sizing the button.
+        NotificationCenter.default.addObserver(
+            context.coordinator, selector: #selector(Coordinator.fillMenu),
+            name: NSPopUpButton.willPopUpNotification, object: button
+        )
+        return button
+    }
+
+    func updateNSView(_ button: NSPopUpButton, context: Context) {
+        context.coordinator.parent = self
+        context.coordinator.showSelection()
+    }
+
+    func sizeThatFits(_ proposal: ProposedViewSize, nsView: NSPopUpButton, context: Context) -> CGSize? {
+        let size = context.coordinator.fullMenuSize()
+        return CGSize(width: min(size.width, proposal.width ?? size.width), height: size.height)
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, NSMenuDelegate {
+        var parent: RuleDestinationPopUp
+        weak var button: NSPopUpButton?
+        private var isMenuOpen = false
+        private static var fullMenuSizes: [[String]: CGSize] = [:]
+
+        init(_ parent: RuleDestinationPopUp) { self.parent = parent }
+
+        private var savedDestination: OpenDestination? {
+            parent.destinations.first { $0.id == parent.selection }
+        }
+
+        /// While closed and without keyboard focus, the menu holds only the saved destination.
+        func showSelection() {
+            // An update must not replace the items under an open menu.
+            guard let button, !isMenuOpen else { return }
+            if button.window?.firstResponder === button {
+                // With keyboard focus the menu stays whole: a typed name selects from it unopened.
+                fillMenu()
+            } else {
+                let item = menuItem(for: savedDestination)
+                button.removeAllItems()
+                button.menu?.addItem(item)
+                button.select(item)
+            }
+            button.cell?.setAccessibilityLabel(parent.accessibilityLabel)
+            button.cell?.setAccessibilityValue(button.selectedItem?.accessibilityTitle())
+        }
+
+        @objc func fillMenu() {
+            guard let button else { return }
+            button.removeAllItems()
+            fullMenu().forEach { button.menu?.addItem($0) }
+            button.select(button.itemArray.first { $0.representedObject as? OpenDestinationID == parent.selection })
+        }
+
+        /// The button keeps the width its whole menu needs, as the Picker it replaced did.
+        /// Rows with the same menu share one measurement.
+        func fullMenuSize() -> CGSize {
+            let key = [savedDestination == nil ? parent.unavailableTitle : ""]
+                + parent.destinations.map { "\($0.mode.rawValue) \($0.browser.name)" }
+            if let size = Self.fullMenuSizes[key] { return size }
+            // shortcut: AppKit's measurement outside a window, up to 1.5 pt wider than the SwiftUI
+            // Picker was on Retina displays; measuring in a window only narrows that to 0.5 pt,
+            // so reproduce SwiftUI's sizing if the difference ever matters.
+            let measure = NSPopUpButton(frame: .zero, pullsDown: false)
+            fullMenu().forEach { measure.menu?.addItem($0) }
+            Self.fullMenuSizes[key] = measure.intrinsicContentSize
+            return measure.intrinsicContentSize
+        }
+
+        func menuWillOpen(_ menu: NSMenu) { isMenuOpen = true }
+
+        func menuDidClose(_ menu: NSMenu) {
+            isMenuOpen = false
+            // AppKit sends the chosen item's action after this call, so restore the closed state on the next turn.
+            DispatchQueue.main.async { [weak self] in self?.showSelection() }
+        }
+
+        /// Same order as OpenDestinationPickerOptions.
+        private func fullMenu() -> [NSMenuItem] {
+            var items = savedDestination == nil ? [menuItem(for: nil)] : []
+            items += parent.destinations.filter { $0.mode == .normal }.map(menuItem(for:))
+            let privateItems = parent.destinations.filter { $0.mode == .privateBrowsing }.map(menuItem(for:))
+            if !privateItems.isEmpty { items += [.separator()] + privateItems }
+            return items
+        }
+
+        /// `nil` stands for a saved destination that is no longer available.
+        private func menuItem(for destination: OpenDestination?) -> NSMenuItem {
+            let item = NSMenuItem(title: parent.unavailableTitle, action: #selector(choose(_:)), keyEquivalent: "")
+            item.target = self
+            item.representedObject = destination?.id ?? parent.selection
+            guard let destination else { return item }
+            item.title = destination.browser.name
+            if destination.mode == .privateBrowsing {
+                let name = destination.displayName(using: parent.appLanguageStore)
+                item.image = NSImage(systemSymbolName: "eyeglasses", accessibilityDescription: nil)
+                item.toolTip = name
+                item.setAccessibilityTitle(name)
+                item.setAccessibilityHelp(name)
+            }
+            return item
+        }
+
+        @objc private func choose(_ item: NSMenuItem) {
+            // A choice typed on the focused button has no menuDidClose to put the saved one back.
+            defer { DispatchQueue.main.async { [weak self] in self?.showSelection() } }
+            // shortcut: an open menu keeps listing a destination withdrawn meanwhile (the Picker
+            // dropped it at once) and choosing it does nothing; rebuild the open menu if that matters.
+            guard let id = item.representedObject as? OpenDestinationID, id != parent.selection,
+                  parent.destinations.contains(where: { $0.id == id }) else { return }
+            parent.onSelect(id)
+        }
+    }
+}
+
+/// A name typed on the focused pop-up selects a destination without opening the menu, a
+/// moment after the key press, so the menu is whole for as long as the button has focus.
+private final class RuleDestinationButton: NSPopUpButton {
+    weak var coordinator: RuleDestinationPopUp.Coordinator?
+
+    override class var cellClass: AnyClass? {
+        get { RuleDestinationCell.self }
+        set {}
+    }
+
+    override func becomeFirstResponder() -> Bool {
+        refreshMenuAfterFocusChange()
+        return super.becomeFirstResponder()
+    }
+
+    override func resignFirstResponder() -> Bool {
+        refreshMenuAfterFocusChange()
+        return super.resignFirstResponder()
+    }
+
+    /// The window names its new first responder only after these calls return.
+    private func refreshMenuAfterFocusChange() {
+        DispatchQueue.main.async { [weak coordinator] in coordinator?.showSelection() }
+    }
+}
+
+/// Offers Press alone, as the Picker did. AppKit's Show Menu opens the menu without
+/// announcing it, which would show the single closed item.
+private final class RuleDestinationCell: NSPopUpButtonCell {
+    override func isAccessibilitySelectorAllowed(_ selector: Selector) -> Bool {
+        selector != #selector(accessibilityPerformShowMenu) && super.isAccessibilitySelectorAllowed(selector)
+    }
+
+    override func accessibilityActionNames() -> [NSAccessibility.Action] { [.press] }
 }

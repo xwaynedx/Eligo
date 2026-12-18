@@ -6,9 +6,15 @@ import XCTest
 final class LaunchAtLoginControllerTests: XCTestCase {
     func testInitialStatusAndDerivedFlagsComeFromService() {
         XCTAssertTrue(LaunchAtLoginController(service: StubLaunchItemService(status: .enabled)).isEnabled)
-        XCTAssertTrue(LaunchAtLoginController(service: StubLaunchItemService(status: .requiresApproval)).requiresApproval)
-        XCTAssertFalse(LaunchAtLoginController(service: StubLaunchItemService(status: .notFound)).isAvailable)
-        XCTAssertTrue(LaunchAtLoginController(service: StubLaunchItemService(status: .notRegistered)).isAvailable)
+        let pending = LaunchAtLoginController(service: StubLaunchItemService(status: .requiresApproval))
+        XCTAssertTrue(pending.requiresApproval)
+        XCTAssertFalse(pending.isEnabled)
+        for status in [SMAppService.Status.notFound, .notRegistered] {
+            let controller = LaunchAtLoginController(service: StubLaunchItemService(status: status))
+            XCTAssertEqual(controller.status, status)
+            XCTAssertFalse(controller.isEnabled)
+            XCTAssertFalse(controller.requiresApproval)
+        }
     }
 
     func testEnableRegistersAndRefreshesStatus() {
@@ -54,7 +60,7 @@ private enum TestError: Error {
     case registerFailed
 }
 
-private final class StubLaunchItemService: LaunchItemService {
+final class StubLaunchItemService: LaunchItemService {
     private(set) var status: SMAppService.Status
     private(set) var registerCallCount = 0
     private(set) var unregisterCallCount = 0

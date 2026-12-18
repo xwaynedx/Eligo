@@ -185,7 +185,8 @@ private final class BulkSheetFixture {
                 appLanguageStore: AppLanguageStore(userDefaults: defaults, systemPreferredLanguages: ["en-US"]),
                 launchAtLoginController: LaunchAtLoginController(service: BulkReadOnlyLaunchService()),
                 defaultBrowserController: DefaultBrowserController(manager: BulkReadOnlyDefaultHandlers(), bundleIdentifier: "test.bulk"),
-                applicationPresentationController: ApplicationPresentationController())
+                applicationPresentationController: ApplicationPresentationController(),
+                updateChecker: makeTestUpdateChecker(userDefaults: defaults))
             window = try XCTUnwrap(controller.window)
         } catch {
             removeApp()

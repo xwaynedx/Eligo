@@ -283,7 +283,8 @@ final class DefaultBrowserWindowIntegrationTests: XCTestCase {
             setupGuideStore: SetupGuideStore(userDefaults: fixture.defaults),
             appLanguageStore: fixture.language,
             launchAtLoginController: settings.launchAtLoginController,
-            defaultBrowserController: fixture.controller
+            defaultBrowserController: fixture.controller,
+            updateChecker: makeTestUpdateChecker(userDefaults: fixture.defaults)
         )
         let notification = Notification(name: NSApplication.didBecomeActiveNotification, object: NSApplication.shared)
         fixture.settings.show()
@@ -452,7 +453,8 @@ private final class DefaultBrowserWindowFixture {
         settings = SettingsWindowController(
             browserRepository: repository, routingPreferencesStore: RoutingPreferencesStore(userDefaults: defaults),
             appLanguageStore: language, launchAtLoginController: LaunchAtLoginController(service: login),
-            defaultBrowserController: controller, applicationPresentationController: ApplicationPresentationController()
+            defaultBrowserController: controller, applicationPresentationController: ApplicationPresentationController(),
+            updateChecker: makeTestUpdateChecker(userDefaults: defaults)
         )
     }
 

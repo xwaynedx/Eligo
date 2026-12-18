@@ -22,7 +22,7 @@ Do not include passwords, session tokens, full URLs containing secrets, or priva
 
 ## Reset
 
-Settings → Browsers → Reset restores Eligo preferences and routing configuration. It does not delete installed browser applications.
+Settings → Browsers → Reset restores browser preferences, routing configuration, and language choice. It does not change Update Check settings or stored Update Check state, does not unregister Launch at Login, and does not delete installed browser applications.
 
 If saved routing settings cannot be read after adding equivalent domains such as
 `example.com。` and `example.com`, follow the [routing preferences recovery guide](routing-preferences-recovery.md)

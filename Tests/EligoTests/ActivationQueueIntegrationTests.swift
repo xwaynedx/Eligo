@@ -335,6 +335,8 @@ final class ActivationQueueIntegrationTests: XCTestCase {
             XCTAssertEqual(f.router.pendingCount, 1)
             f.activator.releaseManually(token: token)
             f.mouse.globalHandlers.last?(f.mouse.click(at: f.clock.now + 1))
+            XCTAssertEqual(f.router.deferredLinkStore.items.map(\.link.url.absoluteString), ["https://example.com/2"])
+            XCTAssertEqual(f.router.deferredLinkStore.items.first?.link.mayHaveBeenOpened, false)
             await f.routeTasks[2].value
             try f.chooserView(2).onCancel?()
             XCTAssertEqual(f.completed, 3)
@@ -353,7 +355,8 @@ final class ActivationQueueIntegrationTests: XCTestCase {
             fixture.system.application = other
             fixture.system.preferredApplications[recipient.processIdentifier] = target
             fixture.workspace.recipient = recipient
-            fixture.enqueue(2)
+            let source = LinkSource.app(AppSender(name: "Slack", bundleIdentifier: "com.tinyspeck.slackmacgap", appURL: nil))
+            fixture.enqueue(2, source: source)
             await fixture.routeTasks[0].value
             try fixture.chooserView(0).onSelect?(OpenDestination(browser: fixture.browser, mode: .normal))
 
@@ -366,6 +369,10 @@ final class ActivationQueueIntegrationTests: XCTestCase {
             XCTAssertEqual(context.surface, .recovery)
             XCTAssertEqual(fixture.completed, 0)
             fixture.mouse.globalHandlers.last?(fixture.mouse.click(at: fixture.clock.now + 1))
+            XCTAssertEqual(fixture.router.deferredLinkStore.items.map(\.link.url.absoluteString), ["https://example.com/1"])
+            XCTAssertEqual(fixture.router.deferredLinkStore.items.first?.link.mayHaveBeenOpened, true,
+                           "Target exit before activation may already have opened the link")
+            XCTAssertEqual(fixture.router.deferredLinkStore.items.first?.link.source, source)
             let second = try XCTUnwrap(fixture.routeTasks.dropFirst().first)
             await second.value
             XCTAssertEqual(other.activationCount, 0)
@@ -373,6 +380,11 @@ final class ActivationQueueIntegrationTests: XCTestCase {
             XCTAssertEqual(fixture.workspace.deliveredURLs.map(\.absoluteString), ["https://example.com/1"])
             try fixture.chooserView(2).onCancel?()
             XCTAssertEqual(fixture.completed, 2)
+            let recalledPanel = try await recallOnlyDeferredLink(in: fixture)
+            XCTAssertEqual(fixture.requests.last?.link.url.absoluteString, "https://example.com/1")
+            XCTAssertEqual(fixture.requests.last?.link.source, source)
+            XCTAssertEqual(fixture.requests.last?.link.mayHaveBeenOpened, true)
+            try fixture.chooserView(recalledPanel).onCancel?()
         }
     }
 
@@ -648,14 +660,14 @@ final class ActivationQueueIntegrationTests: XCTestCase {
         defer { f.cleanup() }
         let controller = MenuBarController(onOpenSettings: {}, onRescanBrowsers: {}, onHelpSetDefaultBrowser: {},
             onOpenAbout: {}, onShowWelcomeGuide: {}, routingPreferencesStore: f.routingPreferences,
-            appLanguageStore: makeEnglishAppLanguageStore(), router: f.router, activator: f.activator, onQuit: {})
+            appLanguageStore: makeEnglishAppLanguageStore(), updateChecker: makeThrowawayTestUpdateChecker(), router: f.router, activator: f.activator, onQuit: {})
         let menu = controller.menu
         let stop = "Stop Waiting for Browser Activation and Continue"
         let recall = "Return to Pending Link"
         f.enqueue(3)
         await f.routeTasks[0].value
         controller.menuNeedsUpdate(menu)
-        XCTAssertNotNil(menu.item(withTitle: "2 links waiting"))
+        XCTAssertNotNil(menu.item(withTitle: "3 links waiting"))
         XCTAssertNil(menu.item(withTitle: stop))
         let returnItem = try XCTUnwrap(menu.item(withTitle: recall))
         menu.performActionForItem(at: menu.index(of: returnItem))
@@ -666,7 +678,7 @@ final class ActivationQueueIntegrationTests: XCTestCase {
         menu.performActionForItem(at: menu.index(of: oldStop))
         await f.routeTasks[1].value
         XCTAssertEqual(f.completed, 1)
-        XCTAssertNotNil(menu.item(withTitle: "1 link waiting"))
+        XCTAssertNotNil(menu.item(withTitle: "2 links waiting"))
         XCTAssertNil(menu.item(withTitle: stop))
         try f.chooserView(f.panels.count - 1).onSelect?(f.privateDestination)
         NSApp.sendAction(try XCTUnwrap(oldStop.action), to: oldStop.target, from: oldStop)
@@ -689,6 +701,19 @@ final class ActivationQueueIntegrationTests: XCTestCase {
     private func findLabel(containing text: String, in view: NSView?) -> NSTextField? {
         if let label = view as? NSTextField, label.stringValue.contains(text) { return label }
         return view?.subviews.lazy.compactMap { self.findLabel(containing: text, in: $0) }.first
+    }
+
+    private func recallOnlyDeferredLink(in fixture: ActivationQueueFixture) async throws -> Int {
+        XCTAssertEqual(fixture.router.deferredLinkStore.items.count, 1)
+        let id = try XCTUnwrap(fixture.router.deferredLinkStore.items.first?.id)
+        XCTAssertTrue(fixture.router.recallDeferredLink(id: id))
+        XCTAssertEqual(fixture.requests.last?.explicitDecisionRequired, true)
+        await (try XCTUnwrap(fixture.routeTasks.last)).value
+        return fixture.panels.count - 1
+    }
+
+    private func deferredItems(in menu: NSMenu) -> [NSMenuItem] {
+        menu.items.filter { $0.representedObject is DeferredID }
     }
 
     private func findButton(_ titleOrIdentifier: String, in view: NSView?) -> NSButton? {
@@ -741,7 +766,8 @@ final class ActivationQueueIntegrationTests: XCTestCase {
         let fixture = try ActivationQueueFixture()
         defer { fixture.cleanup() }
         fixture.gecko.succeeds = false
-        fixture.enqueue(2)
+        let source = LinkSource.app(AppSender(name: "Slack", bundleIdentifier: "com.tinyspeck.slackmacgap", appURL: nil))
+        fixture.enqueue(2, source: source)
         await fixture.routeTasks[0].value
         try fixture.chooserView(0).onSelect?(fixture.privateDestination)
         XCTAssertEqual(fixture.panels.count, 2) // Existing launch-failure recovery, not link 2.
@@ -755,10 +781,223 @@ final class ActivationQueueIntegrationTests: XCTestCase {
         fixture.clock.advance(to: 20)
         XCTAssertEqual(fixture.routeTasks.count, 1)
         fixture.mouse.globalHandlers.last?(fixture.mouse.click(at: fixture.clock.now + 1))
+        XCTAssertEqual(fixture.router.deferredLinkStore.items.map(\.link.url.absoluteString), ["https://example.com/1"])
+        XCTAssertEqual(fixture.router.deferredLinkStore.items.first?.link.mayHaveBeenOpened, false,
+                       "A failed-before-delivery recovery has no evidence that the link opened")
+        XCTAssertEqual(fixture.router.deferredLinkStore.items.first?.link.source, source)
         await fixture.routeTasks[1].value
         try fixture.chooserView(2).onCancel?()
         XCTAssertEqual(fixture.completed, 2)
+        let recalledPanel = try await recallOnlyDeferredLink(in: fixture)
+        XCTAssertEqual(fixture.requests.last?.link.url.absoluteString, "https://example.com/1")
+        XCTAssertEqual(fixture.requests.last?.link.source, source)
+        XCTAssertEqual(fixture.requests.last?.link.mayHaveBeenOpened, false)
+        try fixture.chooserView(recalledPanel).onCancel?()
     }
+
+    func testUnknownDeliveryOutsideClickDefersWithMayHaveBeenOpenedAndShowsNextLink() async throws {
+        let f = try ActivationQueueFixture()
+        defer { f.cleanup() }
+        f.workspace.withhold = true
+        let source = LinkSource.app(AppSender(name: "Slack", bundleIdentifier: "com.tinyspeck.slackmacgap", appURL: nil))
+        f.enqueue(2, source: source)
+        await f.routeTasks[0].value
+        try f.chooserView(0).onSelect?(OpenDestination(browser: f.browser, mode: .normal))
+        f.clock.advance(to: 4)
+        guard case let .awaitingUser(context) = f.router.phase else { return XCTFail("Expected recovery") }
+        XCTAssertEqual(context.surface, .recovery)
+
+        f.mouse.globalHandlers.last?(f.mouse.click(at: f.clock.now + 1))
+
+        let firstDeferred = try XCTUnwrap(f.router.deferredLinkStore.items.first)
+        XCTAssertEqual(firstDeferred.link.url.absoluteString, "https://example.com/1")
+        XCTAssertEqual(firstDeferred.link.source, source)
+        XCTAssertEqual(firstDeferred.link.mayHaveBeenOpened, true)
+        XCTAssertEqual(f.router.deferredLinkStore.items.count, 1)
+        await f.routeTasks[1].value
+        XCTAssertEqual(f.requests.last?.link.url.absoluteString, "https://example.com/2")
+        try f.chooserView(2).onCancel?()
+        XCTAssertEqual(f.completed, 2)
+
+        let recalledPanel = try await recallOnlyDeferredLink(in: f)
+        XCTAssertEqual(f.requests.last?.link.url.absoluteString, "https://example.com/1")
+        XCTAssertEqual(f.requests.last?.link.source, source)
+        XCTAssertEqual(f.requests.last?.link.mayHaveBeenOpened, true)
+        XCTAssertNotNil(findLabel(
+            containing: "This link may already have been opened; choosing a browser will request it again.",
+            in: f.panels[recalledPanel].contentView
+        ))
+
+        let panelsBeforeRedefer = f.panels.count
+        f.mouse.globalHandlers.last?(f.mouse.click(at: f.clock.now + 2))
+
+        let redeferred = try XCTUnwrap(f.router.deferredLinkStore.items.first)
+        XCTAssertEqual(f.router.deferredLinkStore.items.count, 1)
+        XCTAssertNotEqual(redeferred.id, firstDeferred.id)
+        XCTAssertEqual(redeferred.link.mayHaveBeenOpened, true)
+        XCTAssertEqual(f.panels.count, panelsBeforeRedefer)
+
+        let secondRecallPanel = try await recallOnlyDeferredLink(in: f)
+        XCTAssertNotNil(findLabel(
+            containing: "This link may already have been opened; choosing a browser will request it again.",
+            in: f.panels[secondRecallPanel].contentView
+        ))
+        try f.chooserView(secondRecallPanel).onCancel?()
+        XCTAssertTrue(f.router.deferredLinkStore.items.isEmpty)
+    }
+
+    func testUnknownDeliveryChooseAnotherBrowserHidesWarningUntilDeferredAndRecalled() async throws {
+        let f = try ActivationQueueFixture()
+        defer { f.cleanup() }
+        f.workspace.withhold = true
+        f.enqueue(1)
+        await f.routeTasks[0].value
+        try f.chooserView(0).onSelect?(OpenDestination(browser: f.browser, mode: .normal))
+        f.clock.advance(to: 4)
+        guard case let .awaitingUser(context) = f.router.phase else { return XCTFail("Expected recovery") }
+        XCTAssertEqual(context.surface, .recovery)
+        let warning = "This link may already have been opened; choosing a browser will request it again."
+
+        let recoveryPanel = try XCTUnwrap(f.panels.last)
+        let chooseAnother = try XCTUnwrap(findButton("Choose Another Browser", in: recoveryPanel.contentView))
+        chooseAnother.performClick(nil)
+        let continuousPanel = f.panels.count - 1
+        XCTAssertNil(findLabel(containing: warning, in: f.panels[continuousPanel].contentView),
+                     "Continuing the same recovery flow is not a recall")
+
+        f.mouse.globalHandlers.last?(f.mouse.click(at: f.clock.now + 1))
+        XCTAssertEqual(f.router.deferredLinkStore.items.first?.link.mayHaveBeenOpened, true)
+
+        let recalledPanel = try await recallOnlyDeferredLink(in: f)
+        XCTAssertNotNil(findLabel(containing: warning, in: f.panels[recalledPanel].contentView))
+        try f.chooserView(recalledPanel).onCancel?()
+    }
+
+    func testDeferredLinkDoesNotAutoOpenWhenBArrivesAndRequiresRecallAndUserChoice() async throws {
+        let f = try ActivationQueueFixture()
+        defer { f.cleanup() }
+        f.enqueue(1)
+        await f.routeTasks[0].value
+        let firstView = try f.chooserView(0)
+        let staleSelect = firstView.onSelect
+        let deferredURL = "https://example.com/1"
+
+        f.mouse.globalHandlers.last?(f.mouse.click(at: f.clock.now + 1))
+
+        XCTAssertEqual(f.router.deferredLinkStore.items.map(\.link.url.absoluteString), [deferredURL])
+        XCTAssertEqual(f.router.deferredLinkStore.items.count, 1)
+        XCTAssertTrue(f.workspace.deliveredURLs.isEmpty)
+        XCTAssertTrue(f.gecko.deliveredURLs.isEmpty)
+        staleSelect?(f.privateDestination)
+        XCTAssertTrue(f.workspace.deliveredURLs.isEmpty)
+        XCTAssertTrue(f.gecko.deliveredURLs.isEmpty)
+
+        f.router.route(IncomingLink(url: URL(string: "https://example.com/2")!))
+        XCTAssertEqual(f.requests.last?.link.url.absoluteString, "https://example.com/2")
+        await (try XCTUnwrap(f.routeTasks.last)).value
+        XCTAssertEqual(f.panels.count, 2)
+        XCTAssertTrue(f.workspace.deliveredURLs.isEmpty)
+        XCTAssertTrue(f.gecko.deliveredURLs.isEmpty)
+        try f.chooserView(1).onCancel?()
+
+        let matcher = try DomainMatcher(host: "example.com", includesSubdomains: false)
+        try f.routingPreferences.replace(with: RoutingSettings(
+            scope: .allDomains,
+            rules: [DomainRule(matcher: matcher, destinationID: OpenDestinationID(browserID: f.browser.id, mode: .privateBrowsing))],
+            alwaysShowChooser: false
+        ))
+        let deferredID = try XCTUnwrap(f.router.deferredLinkStore.items.first?.id)
+        XCTAssertTrue(f.router.recallDeferredLink(id: deferredID))
+        XCTAssertEqual(f.requests.last?.link.url.absoluteString, deferredURL)
+        XCTAssertEqual(f.requests.last?.explicitDecisionRequired, true)
+        await (try XCTUnwrap(f.routeTasks.last)).value
+
+        XCTAssertEqual(f.panels.count, 3)
+        XCTAssertTrue(f.workspace.deliveredURLs.isEmpty, "A rule match must not auto-open the recalled link")
+        XCTAssertTrue(f.gecko.deliveredURLs.isEmpty, "A rule match must not auto-open the recalled link")
+        try f.chooserView(2).onSelect?(f.privateDestination)
+        XCTAssertEqual(f.gecko.deliveredURLs, [deferredURL])
+        f.confirmFocus()
+    }
+
+    func testOutsideClickWithQueuedLinkAdvancesThatLinkImmediately() async throws {
+        let f = try ActivationQueueFixture()
+        defer { f.cleanup() }
+        f.enqueue(2)
+        await f.routeTasks[0].value
+
+        f.mouse.globalHandlers.last?(f.mouse.click(at: f.clock.now + 1))
+
+        XCTAssertEqual(f.router.deferredLinkStore.items.map(\.link.url.absoluteString), ["https://example.com/1"])
+        XCTAssertEqual(f.requests.last?.link.url.absoluteString, "https://example.com/2")
+        await (try XCTUnwrap(f.routeTasks.last)).value
+        XCTAssertEqual(f.panels.count, 2)
+        XCTAssertTrue(f.workspace.deliveredURLs.isEmpty)
+        XCTAssertTrue(f.gecko.deliveredURLs.isEmpty)
+        try f.chooserView(1).onCancel?()
+        XCTAssertEqual(f.completed, 2)
+    }
+
+    func testGhostLoopDefersInNewestFirstOrderAndEachMenuRowRecallsItsOwnLink() async throws {
+        let f = try ActivationQueueFixture()
+        defer { f.cleanup() }
+        let urlA = URL(string: "https://example.com/1")!
+        let urlB = URL(string: "https://example.com/2")!
+        // The chooser displays only the origin, so give C a distinct host.
+        let urlC = URL(string: "https://c.example.com")!
+
+        f.router.route(IncomingLink(url: urlA))
+        await (try XCTUnwrap(f.routeTasks.first)).value
+        f.mouse.globalHandlers.last?(f.mouse.click(at: f.clock.now + 1))
+        XCTAssertNil(f.router.activeRequestID)
+        XCTAssertEqual(f.router.deferredLinkStore.items.map(\.link.url), [urlA])
+        let idA = try XCTUnwrap(f.router.deferredLinkStore.items.first?.id)
+
+        f.router.route(IncomingLink(url: urlB))
+        await (try XCTUnwrap(f.routeTasks.dropFirst().first)).value
+        f.mouse.globalHandlers.last?(f.mouse.click(at: f.clock.now + 2))
+        XCTAssertNil(f.router.activeRequestID)
+        XCTAssertEqual(f.router.deferredLinkStore.items.map(\.link.url), [urlB, urlA])
+        let idB = try XCTUnwrap(f.router.deferredLinkStore.items.first?.id)
+
+        f.router.route(IncomingLink(url: urlC))
+        await (try XCTUnwrap(f.routeTasks.dropFirst(2).first)).value
+        XCTAssertEqual(f.panels.count, 3)
+        let chooserC = try XCTUnwrap(browserChooserView(in: f.panels.last?.contentView))
+        XCTAssertEqual(chooserC.displayURL, urlC.absoluteString)
+
+        let menuController = MenuBarController(
+            onOpenSettings: {}, onRescanBrowsers: {}, onHelpSetDefaultBrowser: {},
+            onOpenAbout: {}, onShowWelcomeGuide: {},
+            routingPreferencesStore: f.routingPreferences,
+            appLanguageStore: makeEnglishAppLanguageStore(),
+            updateChecker: makeThrowawayTestUpdateChecker(),
+            router: f.router, activator: ImmediateTestActivator(), onQuit: {}
+        )
+        let menu = menuController.menu
+        menuController.menuNeedsUpdate(menu)
+        var rows = deferredItems(in: menu)
+        XCTAssertEqual(rows.count, 2)
+        XCTAssertEqual(rows.map { $0.representedObject as? DeferredID }, [idB, idA])
+
+        chooserC.onCancel?()
+        for (id, url) in [(idB, urlB), (idA, urlA)] {
+            menuController.menuNeedsUpdate(menu)
+            menu.update()
+            let row = try XCTUnwrap(deferredItems(in: menu).first { $0.representedObject as? DeferredID == id })
+            XCTAssertTrue(row.isEnabled)
+            menu.performActionForItem(at: menu.index(of: row))
+            XCTAssertEqual(f.requests.last?.link.url, url)
+            XCTAssertEqual(f.requests.last?.explicitDecisionRequired, true)
+            await (try XCTUnwrap(f.routeTasks.last)).value
+            try f.chooserView(f.panels.count - 1).onCancel?()
+        }
+        rows = deferredItems(in: menu)
+        XCTAssertTrue(rows.isEmpty)
+        XCTAssertTrue(f.workspace.deliveredURLs.isEmpty)
+        XCTAssertTrue(f.gecko.deliveredURLs.isEmpty)
+    }
+
 }
 
 @MainActor
@@ -788,7 +1027,8 @@ private final class ActivationQueueFixture {
             NSApp.activate()
             panel.makeKeyAndOrderFront(nil)
         }
-    }, mouseEvents: mouse.events, now: { [clock] in clock.now }, pasteboard: board)
+    }, mouseEvents: mouse.events, now: { [clock] in clock.now }, pasteboard: board,
+    onDeferLink: { [weak self] link in self?.router.deferLink(link) })
     lazy var coordinator = LinkRoutingCoordinator(
         browserRepository: repository, destinationLauncher: launcher, chooser: chooser,
         activator: activator, routingPreferencesStore: routingPreferences, appLanguageStore: makeEnglishAppLanguageStore(), onOpenSettings: { [weak self] in self?.settingsOpened?() }
@@ -811,8 +1051,8 @@ private final class ActivationQueueFixture {
             routeTasks.append(coordinator.route(request))
         }
     }
-    func enqueue(_ count: Int) {
-        for index in 1...count { router.route(IncomingLink(url: URL(string: "https://example.com/\(index)")!)) }
+    func enqueue(_ count: Int, source: LinkSource? = nil) {
+        for index in 1...count { router.route(IncomingLink(url: URL(string: "https://example.com/\(index)")!, source: source)) }
     }
     func chooserView(_ index: Int) throws -> ChooserView {
         try XCTUnwrap(browserChooserView(in: panels[index].contentView))

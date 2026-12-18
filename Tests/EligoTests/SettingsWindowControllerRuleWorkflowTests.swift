@@ -284,7 +284,8 @@ private final class SettingsWindowControllerRuleWorkflowFixture {
             appLanguageStore: appLanguageStore,
             launchAtLoginController: launchAtLoginController,
             defaultBrowserController: DefaultBrowserController(manager: ControlledDefaultBrowserHandlers(), bundleIdentifier: "test.eligo"),
-            applicationPresentationController: applicationPresentationController
+            applicationPresentationController: applicationPresentationController,
+            updateChecker: makeTestUpdateChecker(userDefaults: userDefaults)
         )
     }
 

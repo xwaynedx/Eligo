@@ -10,7 +10,7 @@ final class LinkRoutingCoordinatorTests: XCTestCase {
         }
     }
 
-    private func assertRuleCreationOpensPendingLinkOnce(outcome: String) async throws {
+    private func assertRuleCreationOpensPendingLinkOnce(outcome: String, explicitDecisionRequired: Bool = false) async throws {
         let (defaults, cleanup) = makeIsolatedUserDefaults()
         defer { cleanup() }
         let safari = makeBrowser(name: "Safari", bundleIdentifier: "com.apple.Safari")
@@ -40,7 +40,11 @@ final class LinkRoutingCoordinatorTests: XCTestCase {
             }
         )
         let link = IncomingLink(url: URL(string: "https://example.com/original?x=1#anchor")!, source: .unknown)
-        await coordinator.route(link) { completed += 1 }.value
+        if explicitDecisionRequired {
+            await coordinator.route(RoutingRequest(link: link, explicitDecisionRequired: true) { completed += 1 }).value
+        } else {
+            await coordinator.route(link) { completed += 1 }.value
+        }
         chooser.createRule?("example.com", OpenDestination(browser: safari, mode: .normal))
         XCTAssertEqual(completed, 0)
         let id = try XCTUnwrap(session.state.presentation?.id)
@@ -57,6 +61,139 @@ final class LinkRoutingCoordinatorTests: XCTestCase {
         if outcome.hasPrefix("reuse") {
             XCTAssertEqual(store.settings.rules, previousRules)
         }
+    }
+
+    func testExplicitDecisionRequiredDoesNotBlockRuleEditorSaveOpen() async throws {
+        try await assertRuleCreationOpensPendingLinkOnce(outcome: "create", explicitDecisionRequired: true)
+    }
+
+    func testExplicitDecisionRequiredSurvivesInfrastructureEnableRecovery() async throws {
+        let (userDefaults, cleanup) = makeIsolatedUserDefaults()
+        defer { cleanup() }
+        let preferences = BrowserPreferences(userDefaults: userDefaults)
+        let safari = makeBrowser(name: "Safari", bundleIdentifier: "com.apple.Safari")
+        try preferences.saveScannedBrowsers([safari], at: Date())
+        try preferences.save([ConfiguredBrowser(browser: safari, isEnabled: false)])
+        let repository = BrowserRepository(scanner: StubBrowserScanner(result: []), preferences: preferences)
+        let store = RoutingPreferencesStore(userDefaults: userDefaults)
+        let destinationID = OpenDestinationID(browserID: safari.id, mode: .normal)
+        try store.replace(with: RoutingSettings(scope: .allDomains, rules: [DomainRule(
+            matcher: DomainMatcher(host: "example.com", includesSubdomains: false), destinationID: destinationID
+        )], alwaysShowChooser: false))
+        let chooser = RecordingBrowserChooser()
+        let launcher = RecordingDestinationLauncher(results: [true])
+        let coordinator = LinkRoutingCoordinator(
+            browserRepository: repository, destinationLauncher: launcher, chooser: chooser,
+            activator: ImmediateTestActivator(), routingPreferencesStore: store,
+            appLanguageStore: makeEnglishAppLanguageStore(), onOpenSettings: {}
+        )
+        let link = IncomingLink(url: URL(string: "https://example.com/recalled")!, source: .unknown)
+        var completed = 0
+        await coordinator.route(RoutingRequest(link: link, explicitDecisionRequired: true) { completed += 1 }).value
+        XCTAssertEqual(chooser.primaryRecoveryAction?.title, "Enable Safari")
+        XCTAssertTrue(launcher.openedURLs.isEmpty)
+
+        chooser.primaryRecoveryAction?.perform()
+
+        XCTAssertEqual(chooser.presentedURL, link.url)
+        XCTAssertTrue(launcher.openedURLs.isEmpty, "Infrastructure repair must return to the forced chooser")
+        chooser.selectionCompletion?(OpenDestination(browser: safari, mode: .normal))
+        XCTAssertEqual(launcher.openedURLs, [link.url])
+        XCTAssertEqual(completed, 1)
+    }
+
+    func testExplicitDecisionRequiredAllowsTryAgainAfterExplicitSelection() async throws {
+        let (preferences, cleanup) = makeIsolatedPreferences()
+        defer { cleanup() }
+        let safari = makeBrowser(name: "Safari", bundleIdentifier: "com.apple.Safari")
+        try preferences.saveScannedBrowsers([safari], at: Date())
+        let repository = BrowserRepository(scanner: StubBrowserScanner(result: []), preferences: preferences)
+        let chooser = RecordingBrowserChooser()
+        let launcher = RecordingDestinationLauncher(results: [false, true])
+        var completed = 0
+        let coordinator = LinkRoutingCoordinator(
+            browserRepository: repository, destinationLauncher: launcher, chooser: chooser,
+            activator: ImmediateTestActivator(), routingPreferencesStore: makeIsolatedRoutingPreferencesStore(),
+            appLanguageStore: makeEnglishAppLanguageStore(), onOpenSettings: {}
+        )
+        let link = IncomingLink(url: URL(string: "https://example.com/recalled")!, source: .unknown)
+        await coordinator.route(RoutingRequest(link: link, explicitDecisionRequired: true) { completed += 1 }).value
+        chooser.selectionCompletion?(OpenDestination(browser: safari, mode: .normal))
+        XCTAssertEqual(chooser.primaryRecoveryAction?.title, "Try Again")
+        XCTAssertEqual(launcher.openedURLs, [link.url])
+
+        chooser.primaryRecoveryAction?.perform()
+
+        XCTAssertEqual(launcher.openedURLs, [link.url, link.url])
+        XCTAssertEqual(chooser.chooserPresentations, 1, "Try Again is an explicit post-decision open and must not re-present the chooser")
+        XCTAssertEqual(completed, 1)
+    }
+
+    func testRecalledLinkWithNoDetectedBrowserShowsRecoveryAndStaysActive() async throws {
+        let (preferences, cleanup) = makeIsolatedPreferences()
+        defer { cleanup() }
+        let repository = BrowserRepository(scanner: StubBrowserScanner(result: []), preferences: preferences)
+        let chooser = RecordingBrowserChooser()
+        let coordinator = LinkRoutingCoordinator(
+            browserRepository: repository, destinationLauncher: RecordingDestinationLauncher(results: []),
+            chooser: chooser, activator: ImmediateTestActivator(),
+            routingPreferencesStore: makeIsolatedRoutingPreferencesStore(),
+            appLanguageStore: makeEnglishAppLanguageStore(), onOpenSettings: {}
+        )
+        let router = URLRouter()
+        var requests: [RoutingRequest] = []
+        var tasks: [Task<Void, Never>] = []
+        router.setHandler { request in
+            requests.append(request)
+            tasks.append(coordinator.route(request))
+        }
+        let link = IncomingLink(url: URL(string: "https://example.com/recalled")!, source: .unknown)
+        let deferred = router.deferLink(link)
+
+        XCTAssertTrue(router.recallDeferredLink(id: deferred.id))
+        await (try XCTUnwrap(tasks.first)).value
+
+        XCTAssertEqual(chooser.recoveryMessage, "No browser apps were found. Rescan or add one in Settings.")
+        XCTAssertEqual(chooser.recoverySource, link.source)
+        guard case let .awaitingUser(context) = router.phase else { return XCTFail("The recalled link must remain active in recovery") }
+        XCTAssertEqual(context.surface, .recovery)
+        XCTAssertNotNil(router.activeRequestID)
+        try XCTUnwrap(requests.first).finish()
+    }
+
+    func testRecalledLinkWithAllBrowsersDisabledShowsEnableRecoveryAndStaysActive() async throws {
+        let (preferences, cleanup) = makeIsolatedPreferences()
+        defer { cleanup() }
+        let safari = makeBrowser(name: "Safari", bundleIdentifier: "com.apple.Safari")
+        try preferences.saveScannedBrowsers([safari], at: Date())
+        try preferences.save([ConfiguredBrowser(browser: safari, isEnabled: false)])
+        let repository = BrowserRepository(scanner: StubBrowserScanner(result: []), preferences: preferences)
+        let chooser = RecordingBrowserChooser()
+        let coordinator = LinkRoutingCoordinator(
+            browserRepository: repository, destinationLauncher: RecordingDestinationLauncher(results: []),
+            chooser: chooser, activator: ImmediateTestActivator(),
+            routingPreferencesStore: makeIsolatedRoutingPreferencesStore(),
+            appLanguageStore: makeEnglishAppLanguageStore(), onOpenSettings: {}
+        )
+        let router = URLRouter()
+        var requests: [RoutingRequest] = []
+        var tasks: [Task<Void, Never>] = []
+        router.setHandler { request in
+            requests.append(request)
+            tasks.append(coordinator.route(request))
+        }
+        let link = IncomingLink(url: URL(string: "https://example.com/recalled")!, source: .unknown)
+        let deferred = router.deferLink(link)
+
+        XCTAssertTrue(router.recallDeferredLink(id: deferred.id))
+        await (try XCTUnwrap(tasks.first)).value
+
+        XCTAssertEqual(chooser.primaryRecoveryAction?.title, "Enable Safari")
+        XCTAssertEqual(chooser.recoverySource, link.source)
+        guard case let .awaitingUser(context) = router.phase else { return XCTFail("The recalled link must remain active in recovery") }
+        XCTAssertEqual(context.surface, .recovery)
+        XCTAssertNotNil(router.activeRequestID)
+        try XCTUnwrap(requests.first).finish()
     }
 
     func testCancelledRuleEditingReturnsSameLinkAndSourceToChooser() async throws {
@@ -213,6 +350,57 @@ final class LinkRoutingCoordinatorTests: XCTestCase {
             chooser.cancelRecovery?()
             XCTAssertEqual(completed, 1)
         }
+    }
+
+    func testExplicitDecisionRequiredSuppressesAutomaticOpensUntilUserChooses() async throws {
+        for scenario in ["domainRule", "bypass"] {
+            try await assertExplicitDecisionRequiredSuppressesAutomaticOpen(scenario: scenario)
+        }
+    }
+
+    private func assertExplicitDecisionRequiredSuppressesAutomaticOpen(scenario: String) async throws {
+        let (userDefaults, cleanup) = makeIsolatedUserDefaults()
+        defer { cleanup() }
+        let preferences = BrowserPreferences(userDefaults: userDefaults)
+        let safari = makeBrowser(name: "Safari", bundleIdentifier: "com.apple.Safari")
+        try preferences.saveScannedBrowsers([safari], at: Date())
+        let repository = BrowserRepository(scanner: StubBrowserScanner(result: []), preferences: preferences)
+        let store = RoutingPreferencesStore(userDefaults: userDefaults)
+        let destinationID = OpenDestinationID(browserID: safari.id, mode: .normal)
+        let settings: RoutingSettings
+        switch scenario {
+        case "domainRule":
+            settings = try RoutingSettings(scope: .allDomains, rules: [DomainRule(
+                matcher: DomainMatcher(host: "example.com", includesSubdomains: false),
+                destinationID: destinationID
+            )], alwaysShowChooser: false)
+        case "bypass":
+            settings = try RoutingSettings(
+                scope: .onlyThese(matchers: [DomainMatcher(host: "inside.example.com", includesSubdomains: false)], bypassDestinationID: destinationID),
+                rules: [], alwaysShowChooser: false
+            )
+        default:
+            return XCTFail("Unknown scenario \(scenario)")
+        }
+        try store.replace(with: settings)
+        let chooser = RecordingBrowserChooser()
+        let launcher = RecordingDestinationLauncher(results: [true, true])
+        let coordinator = LinkRoutingCoordinator(
+            browserRepository: repository, destinationLauncher: launcher, chooser: chooser,
+            activator: ImmediateTestActivator(), routingPreferencesStore: store,
+            appLanguageStore: makeEnglishAppLanguageStore(), onOpenSettings: {}
+        )
+        let link = IncomingLink(url: URL(string: "https://example.com/recalled")!, source: .unknown)
+        var completed = 0
+        let request = RoutingRequest(link: link, explicitDecisionRequired: true) { completed += 1 }
+
+        await coordinator.route(request).value
+
+        XCTAssertEqual(chooser.presentedURL, link.url, scenario)
+        XCTAssertTrue(launcher.openedURLs.isEmpty, "\(scenario) must not open automatically")
+        chooser.selectionCompletion?(OpenDestination(browser: safari, mode: .normal))
+        XCTAssertEqual(launcher.openedURLs, [link.url], "\(scenario) opens after the user's explicit destination choice")
+        XCTAssertEqual(completed, 1, scenario)
     }
 
     func testAcceptedCustomBrowserRemovalPreservesRuleAndPrivateRecovery() async throws {
@@ -981,6 +1169,7 @@ private final class RecordingBrowserChooser: BrowserChoosing {
     private(set) var presentedSource: LinkSource?
     private(set) var presentedDestinations: [OpenDestination] = []
     private(set) var presentedRecentBrowserID: Browser.ID?
+    private(set) var chooserPresentations = 0
     private(set) var recoveryMessage: String?
     private(set) var recoverySource: LinkSource?
     private(set) var primaryRecoveryAction: ChooserRecoveryAction?
@@ -998,11 +1187,13 @@ private final class RecordingBrowserChooser: BrowserChoosing {
         destinations: [OpenDestination],
         recentBrowserID: Browser.ID?,
         routingHint: ChooserRoutingHint?,
+        showsMayHaveBeenOpenedWarning: Bool,
         onRescan: (() -> Void)?,
         onCreateRule: ((String, OpenDestination) -> Void)?,
         completion: @escaping (OpenDestination?) -> Void
     ) {
         presentedURL = link.url
+        chooserPresentations += 1
         presentedSource = link.source
         presentedDestinations = destinations
         presentedRecentBrowserID = recentBrowserID
