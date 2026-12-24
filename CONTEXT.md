@@ -29,7 +29,7 @@ The transient interface in which the user selects an Open Destination for one li
 _Avoid_: Browser list, picker popup
 
 **Deferred Link**:
-A link held in session memory after the user clicks outside the Browser Chooser or a recovery panel. It remains pending rather than opened or saved, is individually recallable from the status menu, and is cleared when Eligo quits. If uncertain delivery was recorded before deferral, the possible-prior-open warning appears only in a chooser for the recalled RoutingRequest, not merely when the original recovery flow continues. The Chinese interface calls it “待处理链接”, the same umbrella wording used for a frozen active link; English distinguishes a stored Deferred Link from the broader use of “pending” for waiting links.
+A link held in session memory after the user clicks outside the Browser Chooser or a recovery panel. It remains individually recallable from the status menu until recalled, explicitly cleared, or Eligo quits. If uncertain delivery was recorded before deferral, the possible-prior-open warning appears only in a chooser for the recalled RoutingRequest, not merely when the original recovery flow continues. The Chinese interface uses “已挂起链接” for the links eligible for clearing and “待处理链接” for the broader set of pending links, which can include a frozen active link.
 _Avoid_: Saved link, suspended link
 
 **Link Source**:

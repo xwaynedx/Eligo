@@ -1,13 +1,27 @@
 import Foundation
 
+extension URL {
+    var isSupportedLink: Bool {
+        let scheme = self.scheme?.lowercased()
+        if scheme == "http" || scheme == "https" { return true }
+        return isFileURL && ["html", "htm", "xhtml"].contains(pathExtension.lowercased())
+    }
+
+    fileprivate var hasAbsoluteLocalPath: Bool {
+        guard path(percentEncoded: true).hasPrefix("/") else { return false }
+        let host = self.host(percentEncoded: true) ?? ""
+        return host.isEmpty || host.lowercased() == "localhost"
+    }
+}
+
 enum OpeningMode: String, Codable, Hashable, Sendable {
     case normal
     case privateBrowsing
 
     func supports(_ url: URL) -> Bool {
         guard self == .privateBrowsing else { return true }
-        let scheme = url.scheme?.lowercased()
-        return scheme == "http" || scheme == "https"
+        guard url.isSupportedLink else { return false }
+        return !url.isFileURL || url.hasAbsoluteLocalPath
     }
 }
 

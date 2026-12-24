@@ -169,6 +169,7 @@ struct SettingsView: View, AppLocalizing {
                         },
                         onEditRoutingScope: presentScopeEditor
                     )
+                    .environmentObject(sectionSelection)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)

@@ -4,6 +4,73 @@ import XCTest
 
 @MainActor
 final class ChooserPresentationLifecycleTests: XCTestCase {
+    func testLinkHelpStaysInsideThePanelAndDoesNotInterceptClicks() throws {
+        _ = NSApplication.shared
+        let link = IncomingLink(url: URL(string: "https://example.com")!)
+        let browser = makeBrowser(name: "Chrome", bundleIdentifier: "com.google.Chrome")
+        for recovery in [false, true] {
+            var panel: NSPanel?
+            let controller = ChooserWindowController(appLanguageStore: makeEnglishAppLanguageStore(),
+                displayPanel: { panel = $0 }, mouseEvents: ChooserMouseEventSource().events)
+            if recovery {
+                controller.presentRecovery(link: link, message: "Retry?", actions: [],
+                    copyAndOpenSettings: ChooserRecoveryAction(title: "Settings") {}, onCancel: {})
+            } else {
+                controller.present(link: link, destinations: DestinationCatalog(enabledBrowsers: [browser]).destinations,
+                    recentBrowserID: nil, routingHint: .domainRule(
+                        OpenDestinationID(browserID: browser.id, mode: .normal), domain: "example.com")) { _ in }
+            }
+            let root = try XCTUnwrap(panel?.contentView)
+            func descendants(_ view: NSView) -> [NSView] { view.subviews.flatMap { [$0] + descendants($0) } }
+            let views = descendants(root)
+            let title = try XCTUnwrap(views.compactMap { $0 as? URLTitleView }.first)
+            var targets: [NSView] = [title.expandButton, title.copyButton]
+            if !recovery {
+                let row = try XCTUnwrap(browserChooserRows(in: root).first)
+                targets.append(try XCTUnwrap(browserChooserPrivateButton(in: row)))
+                targets.append(try XCTUnwrap(views.first { $0.accessibilityIdentifier() == "chooser.routingHint" }))
+            }
+            for target in targets {
+                let area = try XCTUnwrap(target.trackingAreas.first { $0.owner === root })
+                XCTAssertTrue(area.options.contains([.activeInKeyWindow, .mouseEnteredAndExited, .inVisibleRect]))
+                let text = try XCTUnwrap(area.userInfo?["text"] as? String)
+                XCTAssertFalse(text.isEmpty)
+                for point in [NSPoint.zero, NSPoint(x: root.bounds.maxX, y: root.bounds.maxY)] {
+                    let hint = PanelHelpView(text: text, near: point, in: root.bounds)
+                    XCTAssertTrue(root.bounds.contains(hint.frame))
+                    XCTAssertNil(hint.hitTest(NSPoint(x: hint.frame.midX, y: hint.frame.midY)))
+                }
+            }
+            withExtendedLifetime(controller) {}
+        }
+    }
+
+    func testLongPrivateRuleHelpFitsInsideASingleRowChooser() throws {
+        _ = NSApplication.shared
+        let browser = makeBrowser(name: "Google Chrome", bundleIdentifier: "com.google.Chrome")
+        let domain = Array(repeating: String(repeating: "m", count: 61), count: 4).joined(separator: ".")
+        let rule = try DomainMatcher(host: domain, includesSubdomains: false)
+        var panel: NSPanel?
+        let controller = ChooserWindowController(appLanguageStore: makeEnglishAppLanguageStore(),
+            displayPanel: { panel = $0 }, mouseEvents: ChooserMouseEventSource().events)
+        controller.present(link: IncomingLink(url: URL(string: "https://\(domain)")!, source: .unknown),
+            destinations: DestinationCatalog(enabledBrowsers: [browser]).destinations, recentBrowserID: nil,
+            routingHint: .domainRule(OpenDestinationID(browserID: browser.id, mode: .privateBrowsing),
+                                     domain: rule.normalizedHost)) { _ in }
+        let root = try XCTUnwrap(panel?.contentView)
+        let button = try XCTUnwrap(browserChooserPrivateButton(in: browserChooserRows(in: root).first))
+        let area = try XCTUnwrap(button.trackingAreas.first { $0.owner === root })
+        let text = try XCTUnwrap(area.userInfo?["text"] as? String)
+        XCTAssertTrue(text.contains(domain))
+        XCTAssertTrue(button.accessibilityHelp()?.contains(domain) == true)
+        let hint = PanelHelpView(text: text, near: NSPoint(x: 220, y: 80), in: root.bounds)
+        let label = try XCTUnwrap(hint.subviews.compactMap { $0 as? NSTextField }.first)
+        XCTAssertTrue(root.bounds.insetBy(dx: 6, dy: 6).contains(hint.frame))
+        XCTAssertTrue(hint.bounds.contains(label.frame))
+        XCTAssertTrue(label.stringValue.contains("Google Chrome (Private)"))
+        withExtendedLifetime(controller) {}
+    }
+
     func testURLPreviewClicksDoNotCancelPendingLink() throws {
         let mouse = ChooserMouseEventSource()
         var panel: NSPanel?
@@ -15,6 +82,12 @@ final class ChooserPresentationLifecycleTests: XCTestCase {
         let view = try XCTUnwrap(browserChooserView(in: parent.contentView))
         _ = view.handleFlagsChanged(chooserKeyEvent(keyCode: 58, characters: "", modifiers: .option))
         let preview = try XCTUnwrap(parent.childWindows?.first)
+        for window in [parent, preview] {
+            XCTAssertTrue(window.styleMask.contains(.nonactivatingPanel))
+            XCTAssertTrue(window.collectionBehavior.contains([.canJoinAllSpaces, .fullScreenAuxiliary]))
+            XCTAssertFalse(window.hidesOnDeactivate)
+            XCTAssertTrue(window.allowsToolTipsWhenApplicationIsInactive)
+        }
         let click = mouse.click(in: preview, at: mouse.now + 1)
         _ = mouse.localHandlers[0](click)
         mouse.globalHandlers[0](click)
@@ -23,6 +96,105 @@ final class ChooserPresentationLifecycleTests: XCTestCase {
         view.onCancel?()
         XCTAssertEqual(completions, 1)
         XCTAssertTrue(parent.childWindows?.isEmpty ?? true)
+    }
+
+    func testInvisibleChooserAndRecoveryOnlyAcceptEscape() throws {
+        _ = NSApplication.shared
+        let space = SimulatedPanelSpace()
+        let link = IncomingLink(url: URL(string: "https://example.com")!)
+        for recovery in [false, true] {
+            var panel: NSPanel?
+            let controller = ChooserWindowController(
+                appLanguageStore: makeEnglishAppLanguageStore(), displayPanel: { panel = $0 },
+                isPanelVisible: { _ in LinkPanel.isOnScreen(space) },
+                mouseEvents: ChooserMouseEventSource().events
+            )
+            var outcomes: [String] = []
+            if recovery {
+                controller.presentRecovery(link: link, message: "Retry?",
+                    actions: [ChooserRecoveryAction(title: "Retry", isDefault: true) { outcomes.append("retry") }],
+                    copyAndOpenSettings: ChooserRecoveryAction(title: "Settings") { outcomes.append("settings") },
+                    onCancel: { outcomes.append("cancel") })
+            } else {
+                let chrome = makeBrowser(name: "Google Chrome", bundleIdentifier: "com.google.Chrome")
+                controller.present(link: link, destinations: DestinationCatalog(enabledBrowsers: [chrome]).destinations,
+                    recentBrowserID: nil, onCreateRule: { _, _ in outcomes.append("rule") },
+                    completion: { outcomes.append($0 == nil ? "cancel" : "open") })
+            }
+            let window = try XCTUnwrap(panel)
+            XCTAssertTrue(window.styleMask.contains(.nonactivatingPanel))
+            XCTAssertTrue(window.initialFirstResponder?.needsPanelToBecomeKey == true)
+            let responder = window.firstResponder
+            let keys: [(UInt16, String, NSEvent.ModifierFlags)] = [
+                (18, "1", []), (18, "!", .shift), (36, "\r", []), (76, "\u{3}", .shift),
+                (36, "\r", .command), (49, " ", []), (48, "\t", [])
+            ]
+            for (shown, onSpace, unobscured) in [(false, true, true), (true, false, true), (true, true, false)] {
+                space.shown = shown
+                space.onSpace = onSpace
+                space.unobscured = unobscured
+                XCTAssertFalse(LinkPanel.isOnScreen(space))
+                XCTAssertFalse(controller.isInFront)
+                for (code, chars, modifiers) in keys {
+                    let event = chooserKeyEvent(keyCode: code, characters: chars, modifiers: modifiers,
+                                                windowNumber: window.windowNumber)
+                    window.sendEvent(event)
+                    XCTAssertTrue(window.performKeyEquivalent(with: event))
+                }
+                XCTAssertTrue(window.firstResponder === responder)
+                XCTAssertTrue(outcomes.isEmpty)
+            }
+            func option(_ held: Bool) throws {
+                window.sendEvent(try XCTUnwrap(NSEvent.keyEvent(
+                    with: .flagsChanged, location: .zero, modifierFlags: held ? .option : [], timestamp: 0,
+                    windowNumber: window.windowNumber, context: nil, characters: "", charactersIgnoringModifiers: "",
+                    isARepeat: false, keyCode: 58)))
+            }
+            try option(true)
+            XCTAssertTrue(window.childWindows?.isEmpty ?? true)
+            space.unobscured = true
+            try option(true)
+            XCTAssertEqual(window.childWindows?.count, 1)
+            space.onSpace = false
+            try option(false)
+            XCTAssertTrue(window.childWindows?.isEmpty ?? true)
+            controller.bringToFront()
+            space.onSpace = true
+            try option(true)
+            XCTAssertEqual(window.childWindows?.count, 1)
+            try option(false)
+            XCTAssertTrue(window.childWindows?.isEmpty ?? true)
+            XCTAssertTrue(outcomes.isEmpty)
+            window.sendEvent(chooserKeyEvent(keyCode: 53, characters: "\u{1B}", windowNumber: window.windowNumber))
+            XCTAssertEqual(outcomes, ["cancel"])
+            XCTAssertNil(window.delegate)
+        }
+    }
+
+    func testChooserShortcutsOnAnotherDisplayUseThePresentedWindow() throws {
+        _ = NSApplication.shared
+        let display = NSRect(x: -1920, y: 150, width: 1920, height: 1080)
+        let space = SimulatedPanelSpace()
+        let browsers = [makeBrowser(name: "Safari", bundleIdentifier: "com.apple.Safari"),
+                        makeBrowser(name: "Firefox", bundleIdentifier: "org.mozilla.firefox")]
+        for (code, chars, index) in [(UInt16(19), "2", 1), (36, "\r", 0)] {
+            var panel: NSPanel?
+            var selections: [OpenDestinationID?] = []
+            let controller = ChooserWindowController(
+                appLanguageStore: makeEnglishAppLanguageStore(), displayPanel: { panel = $0 },
+                isPanelVisible: { display.contains($0.frame) && LinkPanel.isOnScreen(space) },
+                screenGeometry: { (display, NSPoint(x: -150, y: 200)) },
+                mouseEvents: ChooserMouseEventSource().events
+            )
+            controller.present(link: IncomingLink(url: URL(string: "https://example.com")!),
+                               destinations: DestinationCatalog(enabledBrowsers: browsers).destinations,
+                               recentBrowserID: browsers[0].id) { selections.append($0?.id) }
+            let window = try XCTUnwrap(panel)
+            XCTAssertTrue(display.contains(window.frame))
+            window.sendEvent(chooserKeyEvent(keyCode: code, characters: chars, windowNumber: window.windowNumber))
+            XCTAssertEqual(selections, [OpenDestinationID(browserID: browsers[index].id, mode: .normal)])
+            withExtendedLifetime(controller) {}
+        }
     }
 
     func testPanelInputDeliversEnterShiftEnterAndEscapeOnce() throws {
@@ -36,9 +208,12 @@ final class ChooserPresentationLifecycleTests: XCTestCase {
             ]
             for (keyCode, characters, modifiers, expectedMode) in keys {
                 var displayedPanel: NSPanel?
+                var dismissals: [LinkPanelDismissal] = []
                 let controller = ChooserWindowController(
                     appLanguageStore: makeEnglishAppLanguageStore(), displayPanel: { displayedPanel = $0 },
-                    mouseEvents: ChooserMouseEventSource().events
+                    isPanelVisible: { _ in true },
+                    mouseEvents: ChooserMouseEventSource().events,
+                    onWillDismiss: { dismissals.append($0) }
                 )
                 var selected: [OpenDestinationID?] = []
                 controller.present(
@@ -60,6 +235,7 @@ final class ChooserPresentationLifecycleTests: XCTestCase {
                 ))
 
                 XCTAssertEqual(selected, [expectedMode.map { OpenDestinationID(browserID: chrome.id, mode: $0) }])
+                XCTAssertEqual(dismissals, [expectedMode == nil ? .cancel : .action])
                 XCTAssertNil(view.onSelect)
                 XCTAssertNil(view.onCancel)
                 XCTAssertTrue(browserChooserRows(in: view).allSatisfy { !$0.isEnabled })
@@ -70,9 +246,11 @@ final class ChooserPresentationLifecycleTests: XCTestCase {
     func testOldSelectionAndEscapeCallbacksCannotEndNextPresentationAndReplacementDoesNotDefer() throws {
         var panels: [NSPanel] = []
         var deferred: [IncomingLink] = []
+        var dismissals: [LinkPanelDismissal] = []
         let controller = ChooserWindowController(
             appLanguageStore: makeEnglishAppLanguageStore(), displayPanel: { panels.append($0) },
             mouseEvents: ChooserMouseEventSource().events,
+            onWillDismiss: { dismissals.append($0) },
             onDeferLink: { deferred.append($0) }
         )
         var results: [Int] = []
@@ -86,6 +264,7 @@ final class ChooserPresentationLifecycleTests: XCTestCase {
         let currentView = try XCTUnwrap(browserChooserView(in: panels[1].contentView))
         currentView.onCancel?()
         XCTAssertEqual(results, [1, 2])
+        XCTAssertEqual(dismissals, [.replacement, .cancel])
     }
 
     func testOldWindowResignationCannotFinishNextPresentation() throws {
@@ -114,9 +293,11 @@ final class ChooserPresentationLifecycleTests: XCTestCase {
                 let mouse = ChooserMouseEventSource()
                 var panel: NSPanel?
                 var deferred: [IncomingLink] = []
+                var dismissals: [LinkPanelDismissal] = []
                 let controller = ChooserWindowController(
                     appLanguageStore: makeEnglishAppLanguageStore(), displayPanel: { panel = $0 },
                     mouseEvents: mouse.events, now: { mouse.now },
+                    onWillDismiss: { dismissals.append($0) },
                     onDeferLink: { deferred.append($0) }
                 )
                 var completions = 0
@@ -135,6 +316,7 @@ final class ChooserPresentationLifecycleTests: XCTestCase {
                     else { XCTAssertTrue(mouse.localHandlers[0](event) === event) }
                 }
                 XCTAssertEqual(completions, 1)
+                XCTAssertEqual(dismissals, [.outsideClick])
                 XCTAssertEqual(deferred.map(\.url), [URL(string: "https://example.com")!])
                 XCTAssertEqual(mouse.masks, Array(repeating: [.leftMouseDown, .rightMouseDown, .otherMouseDown], count: 2))
             }
@@ -261,9 +443,10 @@ final class ChooserPresentationLifecycleTests: XCTestCase {
     func testRuleActionTearsDownClickMonitorsBeforeOpeningSettings() throws {
         let mouse = ChooserMouseEventSource()
         var panel: NSPanel?
+        var dismissals: [LinkPanelDismissal] = []
         let controller = ChooserWindowController(
             appLanguageStore: makeEnglishAppLanguageStore(), displayPanel: { panel = $0 },
-            mouseEvents: mouse.events
+            mouseEvents: mouse.events, onWillDismiss: { dismissals.append($0) }
         )
         var completions = 0
         var ruleActions = 0
@@ -273,6 +456,7 @@ final class ChooserPresentationLifecycleTests: XCTestCase {
             recentBrowserID: nil,
             onCreateRule: { _, _ in
                 XCTAssertEqual(mouse.removed, [1, 2])
+                XCTAssertEqual(dismissals, [.action])
                 ruleActions += 1
             }
         ) { _ in completions += 1 }
@@ -304,17 +488,25 @@ final class ChooserPresentationLifecycleTests: XCTestCase {
         for useEscape in [false, true] {
             var panels: [NSPanel] = []
             var deferred: [IncomingLink] = []
+            let system = ControlledActivationSystem()
+            let focus = LinkPanelFocusController(system: system, frontmost: { ControlledActivationApplication.eligo })
+            let source = ControlledActivationApplication()
+            let link = IncomingLink(url: URL(string: "https://example.com/recovery")!)
+            let request = RoutingRequest(link: link) {}
+            focus.applicationActivated(source)
+            focus.beginRequest(request)
             let controller = ChooserWindowController(
                 appLanguageStore: makeEnglishAppLanguageStore(), displayPanel: { panels.append($0) },
                 mouseEvents: ChooserMouseEventSource().events,
+                onWillDismiss: { focus.panelWillClose($0, hasQueuedLink: false) },
                 onDeferLink: { deferred.append($0) }
             )
             var cancellations = 0
             controller.presentRecovery(
-                link: IncomingLink(url: URL(string: "https://example.com/recovery")!),
+                link: link,
                 message: "Recovery", actions: [],
                 copyAndOpenSettings: ChooserRecoveryAction(title: "Copy Link and Open Settings") {},
-                onCancel: { cancellations += 1 }
+                onCancel: { request.finish(); cancellations += 1 }
             )
             let panel = try XCTUnwrap(panels.first)
             if useEscape {
@@ -323,14 +515,18 @@ final class ChooserPresentationLifecycleTests: XCTestCase {
                 try XCTUnwrap(findButton("Cancel", in: panel.contentView)).performClick(nil)
             }
             XCTAssertEqual(cancellations, 1)
+            XCTAssertEqual(system.yieldedProcessIdentifiers, [source.processIdentifier])
+            XCTAssertEqual(source.activationCount, 1)
             XCTAssertTrue(deferred.isEmpty, useEscape ? "Recovery Esc discards without deferring" : "Recovery Cancel discards without deferring")
         }
 
         var panels: [NSPanel] = []
         var deferred: [IncomingLink] = []
+        var dismissals: [LinkPanelDismissal] = []
         let controller = ChooserWindowController(
             appLanguageStore: makeEnglishAppLanguageStore(), displayPanel: { panels.append($0) },
             mouseEvents: ChooserMouseEventSource().events,
+            onWillDismiss: { dismissals.append($0) },
             onDeferLink: { deferred.append($0) }
         )
         var cancellations = 0
@@ -348,6 +544,7 @@ final class ChooserPresentationLifecycleTests: XCTestCase {
         )
         XCTAssertEqual(cancellations, 1)
         XCTAssertEqual(panels.count, 2)
+        XCTAssertEqual(dismissals, [.replacement])
         XCTAssertTrue(deferred.isEmpty, "Internal recovery replacement tears down without deferring")
     }
 
@@ -426,6 +623,15 @@ final class ChooserPresentationLifecycleTests: XCTestCase {
             completion: completion
         )
     }
+}
+
+private final class SimulatedPanelSpace: NSPanel {
+    var shown = true
+    var onSpace = true
+    var unobscured = true
+    override var isVisible: Bool { shown }
+    override var isOnActiveSpace: Bool { onSpace }
+    override var occlusionState: NSWindow.OcclusionState { unobscured ? [.visible] : [] }
 }
 
 @MainActor

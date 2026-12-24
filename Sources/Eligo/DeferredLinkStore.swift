@@ -22,6 +22,10 @@ final class DeferredLinkStore {
         items.contains { $0.id == id }
     }
 
+    func remove(_ ids: Set<DeferredID>) {
+        items.removeAll { ids.contains($0.id) }
+    }
+
     @discardableResult
     func consume(_ id: DeferredID) -> DeferredLink? {
         guard let index = items.firstIndex(where: { $0.id == id }) else { return nil }

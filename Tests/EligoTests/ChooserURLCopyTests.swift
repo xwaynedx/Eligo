@@ -301,7 +301,8 @@ final class ChooserURLCopyTests: XCTestCase {
         XCTAssertEqual(button.nextKeyView?.accessibilityIdentifier(), "chooser.expandLink")
         XCTAssertTrue(button.nextKeyView?.nextKeyView === row)
         XCTAssertEqual(row.nextKeyView?.accessibilityIdentifier(), "chooser.createRule")
-        XCTAssertTrue(row.nextKeyView?.nextKeyView === view)
+        XCTAssertEqual(row.nextKeyView?.nextKeyView?.accessibilityIdentifier(), "chooser.cancel")
+        XCTAssertTrue(row.nextKeyView?.nextKeyView?.nextKeyView === view)
         XCTAssertTrue(window.makeFirstResponder(button))
         XCTAssertTrue(view.handleKeyDown(chooserKeyEvent(keyCode: 36, characters: "\r")))
         XCTAssertEqual(pasteboard.string(forType: .string), url.absoluteString)
@@ -523,6 +524,7 @@ final class ChooserURLCopyTests: XCTestCase {
         var displayedPanel: NSPanel?
         let controller = ChooserWindowController(
             appLanguageStore: makeEnglishAppLanguageStore(), displayPanel: { displayedPanel = $0 },
+            isPanelVisible: { _ in true },
             mouseEvents: ChooserMouseEventSource().events, pasteboard: pasteboard
         )
         controller.present(

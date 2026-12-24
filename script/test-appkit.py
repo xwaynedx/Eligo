@@ -10,6 +10,8 @@ import tempfile
 
 TESTS = (
     ('EligoTests.BrowserSettingsIntegrationTests',
+     'testRecoveryFocusesRuleSearchWithoutChangingTheSettingsSection'),
+    ('EligoTests.BrowserSettingsIntegrationTests',
      'testMenuRecallsTheFrontmostNestedPasteSheetAndPreservesItsDraft'),
     ('EligoTests.ChooserKeyboardFocusTests',
      'testReopenedForegroundPanelStartsAtChooserAndTabsToCopy'),

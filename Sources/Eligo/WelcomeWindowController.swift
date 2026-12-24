@@ -10,6 +10,7 @@ final class WelcomeWindowController: NSWindowController, NSWindowDelegate {
     private let appLanguageStore: AppLanguageStore
     private let browserRepository: BrowserRepository
     private let defaultBrowserController: DefaultBrowserController
+    private let applicationPresentationController: ApplicationPresentationController
     private let onOpenSettings: () -> Void
     private let onAddFirstRule: () -> Void
 
@@ -17,16 +18,19 @@ final class WelcomeWindowController: NSWindowController, NSWindowDelegate {
         appLanguageStore: AppLanguageStore,
         browserRepository: BrowserRepository,
         defaultBrowserController: DefaultBrowserController,
+        applicationPresentationController: ApplicationPresentationController,
         onOpenSettings: @escaping () -> Void,
         onAddFirstRule: @escaping () -> Void
     ) {
         self.appLanguageStore = appLanguageStore
         self.browserRepository = browserRepository
         self.defaultBrowserController = defaultBrowserController
+        self.applicationPresentationController = applicationPresentationController
         self.onOpenSettings = onOpenSettings
         self.onAddFirstRule = onAddFirstRule
 
-        let window = NSWindow()
+        let window = EligoWindow()
+        window.panelFocus = applicationPresentationController.panelFocus
         window.styleMask = [.titled, .closable, .miniaturizable]
         window.title = "Eligo"
         window.titleVisibility = .hidden
@@ -41,7 +45,7 @@ final class WelcomeWindowController: NSWindowController, NSWindowDelegate {
         fatalError("init(coder:) has not been implemented")
     }
 
-    func show() {
+    func show(userInitiated: Bool = true) {
         guard let window else { return }
         defaultBrowserController.beginObserving(for: window)
         window.contentViewController = NSHostingController(
@@ -61,7 +65,7 @@ final class WelcomeWindowController: NSWindowController, NSWindowDelegate {
             )
         )
         window.center()
-        NSApp.activate(ignoringOtherApps: true)
+        applicationPresentationController.windowWillShow(userInitiated: userInitiated)
         window.makeKeyAndOrderFront(nil)
     }
 

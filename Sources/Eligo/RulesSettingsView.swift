@@ -34,7 +34,10 @@ struct RulesSettingsView: View, AppLocalizing {
     let onAction: (RulesSettingsAction) -> Void
     let onEditRoutingScope: () -> Void
     var appLanguageStore: AppLanguageStore { destinationContext.appLanguageStore }
+    @EnvironmentObject private var sectionSelection: SettingsSectionSelection
+    @Environment(\.controlActiveState) private var controlActiveState
     @State private var searchText = ""
+    @FocusState private var searchFocused: Bool
     @State private var browserFilter: Browser.ID?
 
     static func filteredRules(
@@ -82,6 +85,12 @@ struct RulesSettingsView: View, AppLocalizing {
                     Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                     TextField(t("Search domains or browsers"), text: $searchText)
                         .textFieldStyle(.plain)
+                        .focused($searchFocused)
+                        .onChange(of: sectionSelection.focusRuleSearch && controlActiveState == .key, initial: true) { _, requested in
+                            guard requested else { return }
+                            searchFocused = true
+                            sectionSelection.focusRuleSearch = false
+                        }
                     if !searchText.isEmpty {
                         Button { searchText = "" } label: { Image(systemName: "xmark.circle.fill") }
                             .buttonStyle(.plain)

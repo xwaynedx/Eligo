@@ -231,6 +231,139 @@ final class ActivationQueueIntegrationTests: XCTestCase {
         XCTAssertEqual(f.workspace.deliveredURLs.count, 1)
     }
 
+    func testRestoredSettingsProtectsItsEditorDuringDirectRuleLaunch() async throws {
+        try await checkDirectRuleEditorProtection(afterActivation: [1, 10], expectedMoves: [[1, 10]])
+    }
+
+    func testSheetRaisedBeforeSettingsProtectsItsEditorDuringDirectRuleLaunch() async throws {
+        try await checkDirectRuleEditorProtection(afterActivation: [3, 10, 1], expectedMoves: [[1, 10]])
+    }
+
+    func testMissingAnchorStillProtectsTheEditorDuringDirectRuleLaunch() async throws {
+        try await checkDirectRuleEditorProtection(afterActivation: [1], expectedMoves: [])
+    }
+
+    private func checkDirectRuleEditorProtection(afterActivation: [Int], expectedMoves: [[Int]]) async throws {
+        _ = NSApplication.shared
+        let stack = SimulatedWindowStack()
+        // The sender (10) initially covers both the editor sheet (3) and Settings (1).
+        stack.appWindows = [1, 3]
+        stack.frontToBack = [10, 3, 1]
+        let f = try ActivationQueueFixture(windowOrder: stack.order)
+        defer { f.cleanup() }
+        let window = EligoWindow(contentRect: .zero, styleMask: .titled, backing: .buffered, defer: false)
+        window.panelFocus = f.panelFocus
+        let editor = SimulatedEditorSheet()
+        editor.owner = window
+        f.workspace.withhold = true
+        try f.installNormalRule()
+        f.panelFocus.applicationActivated(ControlledActivationApplication())
+        f.panelFocus.applicationWillBecomeActive()
+        stack.frontToBack = afterActivation
+        if afterActivation.contains(3) { stack.keySheet = (3, 1) }
+        f.panelFocus.prepareForIncomingLink()
+        XCTAssertFalse(f.panelFocus.allowsInput(.keyDown, in: editor))
+        let link = IncomingLink(url: URL(string: "https://auto.example/direct")!)
+        f.router.route(link)
+        await (try XCTUnwrap(f.routeTasks.first)).value
+
+        XCTAssertEqual(stack.moves, expectedMoves)
+        XCTAssertTrue(f.panels.isEmpty)
+        XCTAssertEqual(f.workspace.deliveredURLs, [link.url])
+        XCTAssertFalse(window.canBecomeKey)
+        XCTAssertFalse(f.panelFocus.allowsInput(.keyDown, in: editor))
+        try XCTUnwrap(f.workspace.replies.first)(.success(nil))
+        guard case .settlingActivation = f.router.phase else { return XCTFail("Expected activation wait") }
+        XCTAssertFalse(f.panelFocus.allowsInput(.keyDown, in: editor))
+        f.clock.advance(to: 5)
+        XCTAssertEqual(f.completed, 1)
+        XCTAssertTrue(window.canBecomeKey)
+        XCTAssertTrue(f.panelFocus.allowsInput(.keyDown, in: editor))
+    }
+
+    func testCancellingChooserProtectsTheEditorThroughQueuedRuleLaunches() async throws {
+        try await checkQueuedRuleLaunches(initiallyQueued: 2, arrivingDuringActivation: 0)
+    }
+
+    func testRuleQueuedDuringActivationKeepsEditorProtectionAfterTimeout() async throws {
+        try await checkQueuedRuleLaunches(initiallyQueued: 1, arrivingDuringActivation: 1)
+    }
+
+    func testRuleQueuedDuringEachSuccessiveActivationKeepsEditorProtection() async throws {
+        try await checkQueuedRuleLaunches(initiallyQueued: 1, arrivingDuringActivation: 2)
+    }
+
+    private func checkQueuedRuleLaunches(initiallyQueued: Int, arrivingDuringActivation: Int) async throws {
+        _ = NSApplication.shared
+        let f = try ActivationQueueFixture()
+        defer { f.cleanup() }
+        let source = ControlledActivationApplication(processIdentifier: 43)
+        f.panelFocus.applicationActivated(source)
+        let window = EligoWindow(contentRect: .zero, styleMask: .titled, backing: .buffered, defer: false)
+        window.panelFocus = f.panelFocus
+        let sheet = SimulatedEditorSheet()
+        let editor = SimulatedEditorSheet()
+        sheet.owner = window
+        editor.owner = sheet
+        f.workspace.withhold = true
+        try f.installNormalRule()
+        let direct = (1...(initiallyQueued + arrivingDuringActivation)).map { URL(string: "https://auto.example/\($0)")! }
+        var late = direct.dropFirst(initiallyQueued)
+        f.enqueue(1)
+        for url in direct.prefix(initiallyQueued) { f.router.route(IncomingLink(url: url)) }
+        await f.routeTasks[0].value
+        try f.chooserView(0).onCancel?()
+
+        for index in direct.indices {
+            await (try XCTUnwrap(f.routeTasks.last)).value
+            XCTAssertEqual(f.panels.count, 1)
+            XCTAssertEqual(f.workspace.deliveredURLs, Array(direct.prefix(index + 1)))
+            guard case .launching = f.router.phase else { return XCTFail("Expected direct launch") }
+            XCTAssertFalse(window.canBecomeKey)
+            XCTAssertFalse(f.panelFocus.allowsInput(.keyDown, in: editor))
+
+            try XCTUnwrap(f.workspace.replies.last)(.success(nil))
+            guard case .settlingActivation = f.router.phase else { return XCTFail("Expected activation wait") }
+            XCTAssertFalse(f.panelFocus.allowsInput(.keyDown, in: editor))
+            if let next = late.popFirst() {
+                XCTAssertEqual(f.router.pendingCount, 0)
+                f.router.route(IncomingLink(url: next))
+                XCTAssertEqual(f.router.pendingCount, 1)
+                XCTAssertEqual(f.workspace.deliveredURLs.count, index + 1)
+            }
+            f.clock.advance(to: f.clock.now + 5)
+        }
+        XCTAssertEqual(f.completed, direct.count + 1)
+        XCTAssertNil(f.router.activeRequestID)
+        XCTAssertEqual(source.activationCount, 0)
+        XCTAssertTrue(window.canBecomeKey)
+        XCTAssertTrue(f.panelFocus.allowsInput(.keyDown, in: editor))
+    }
+
+    func testIndependentRuleLaunchAfterQueueDrainsDoesNotInheritEditorProtection() async throws {
+        let f = try ActivationQueueFixture()
+        defer { f.cleanup() }
+        try f.installNormalRule()
+        let link = IncomingLink(url: URL(string: "https://auto.example/independent")!)
+        f.enqueue(1)
+        f.router.route(link)
+        await f.routeTasks[0].value
+        try f.chooserView(0).onCancel?()
+        await (try XCTUnwrap(f.routeTasks.last)).value
+        XCTAssertTrue(f.panelFocus.isHandingOff)
+        f.clock.advance(to: 5)
+        XCTAssertNil(f.router.activeRequestID)
+
+        // No intervening click or application switch clears the previous handoff.
+        f.router.route(link)
+        await (try XCTUnwrap(f.routeTasks.last)).value
+        guard case .settlingActivation = f.router.phase else { return XCTFail("Expected a new activation wait") }
+        XCTAssertEqual(f.workspace.deliveredURLs, [link.url, link.url])
+        XCTAssertFalse(f.panelFocus.isHandingOff)
+        f.clock.advance(to: 10)
+        XCTAssertEqual(f.completed, 3)
+    }
+
     func testAutomaticRoutesCannotOverlapUnsettledActivationForTheSameProcess() async throws {
         let fixture = try ActivationQueueFixture()
         defer { fixture.cleanup() }
@@ -547,6 +680,13 @@ final class ActivationQueueIntegrationTests: XCTestCase {
         }
         XCTAssertNil(f.repository.recentBrowserIdentifier)
         XCTAssertEqual(submissions, 1)
+        XCTAssertFalse(context.isInFront())
+        context.bringToFront()
+        XCTAssertTrue(panel.isKeyWindow)
+        XCTAssertEqual(f.panels.count, 3)
+        XCTAssertTrue(f.panels.last === panel)
+        XCTAssertEqual(f.router.activeRequestID, firstID)
+        XCTAssertEqual(submissions, 1)
         again.performClick(nil)
         let receipts = try await native.receivedURLs(for: recipient, count: 2)
         XCTAssertEqual(receipts.map { $0.resolvingSymlinksInPath() }, Array(repeating: file.resolvingSymlinksInPath(), count: 2))
@@ -557,7 +697,8 @@ final class ActivationQueueIntegrationTests: XCTestCase {
         XCTAssertEqual(submissions, 2)
         XCTAssertEqual(f.completed, 1)
         XCTAssertEqual(f.repository.recentBrowserIdentifier, browser.id)
-        try f.chooserView(2).onCancel?()
+        XCTAssertEqual(f.panels.count, 4)
+        try f.chooserView(3).onCancel?()
         XCTAssertEqual(f.completed, 2)
     }
 
@@ -655,6 +796,48 @@ final class ActivationQueueIntegrationTests: XCTestCase {
         f.settingsOpened = nil
     }
 
+    func testMenuRestoresInvisibleChooserAndDeliversTheSameLinkInEitherMode() async throws {
+        _ = NSApplication.shared
+        for isPrivate in [false, true] {
+            let f = try ActivationQueueFixture()
+            defer { f.cleanup() }
+            let controller = MenuBarController(onOpenSettings: {}, onRescanBrowsers: {}, onHelpSetDefaultBrowser: {},
+                onOpenAbout: {}, onShowWelcomeGuide: {}, routingPreferencesStore: f.routingPreferences,
+                appLanguageStore: makeEnglishAppLanguageStore(), updateChecker: makeThrowawayTestUpdateChecker(),
+                router: f.router, activator: f.activator, statusItem: NSStatusItem(), onQuit: {})
+            let menu = controller.menu
+            let link = IncomingLink(url: URL(string: "https://example.com/recall")!)
+            let deferred = f.router.deferLink(link)
+            controller.menuNeedsUpdate(menu)
+            let row = try XCTUnwrap(menu.items.first { ($0.representedObject as? DeferredID) == deferred.id })
+            menu.performActionForItem(at: menu.index(of: row))
+            let routing = try XCTUnwrap(f.routeTasks.first)
+            await routing.value
+            let request = try XCTUnwrap(f.router.activeRequestID)
+            let panel = try XCTUnwrap(f.panels.first)
+            f.presentedPanel = nil
+            let enter = chooserKeyEvent(keyCode: 36, characters: "\r", modifiers: isPrivate ? .shift : [],
+                                        windowNumber: panel.windowNumber)
+            panel.sendEvent(enter)
+            XCTAssertTrue(f.gecko.deliveredURLs.isEmpty && f.workspace.deliveredURLs.isEmpty)
+            controller.menuNeedsUpdate(menu)
+            let recall = try XCTUnwrap(menu.item(withTitle: "Return to Pending Link"))
+            menu.performActionForItem(at: menu.index(of: recall))
+            XCTAssertTrue(f.presentedPanel === panel)
+            XCTAssertEqual(f.router.activeRequestID, request)
+            XCTAssertTrue(f.router.deferredLinkStore.items.isEmpty)
+            panel.sendEvent(enter)
+            XCTAssertEqual(f.workspace.deliveredURLs, isPrivate ? [] : [link.url])
+            XCTAssertEqual(f.gecko.deliveredURLs, isPrivate ? [link.url.absoluteString] : [])
+            // The workspace can accept a launch before the recipient registers.
+            f.system.application = ControlledActivationApplication()
+            f.confirmFocus()
+            await nextMainTurn()
+            XCTAssertEqual(f.completed, 1)
+            XCTAssertNil(f.router.activeRequestID)
+        }
+    }
+
     func testMenuActionsFollowLiveRequestSurfaceAndRejectStaleActivationToken() async throws {
         let f = try ActivationQueueFixture()
         defer { f.cleanup() }
@@ -721,13 +904,53 @@ final class ActivationQueueIntegrationTests: XCTestCase {
         return view?.subviews.lazy.compactMap { self.findButton(titleOrIdentifier, in: $0) }.first
     }
 
-    func testLocalHTMLFilesOfferOnlyNormalOpeningThroughChooserAndKeyboard() async throws {
-        for ext in ["html", "htm", "xhtml"] {
+    func testLocalHTMLFilesOpenNormallyOrPrivatelyThroughChooserAndKeyboard() async throws {
+        enum Action: CaseIterable { case normal, privateButton, shiftReturn, shiftDigit }
+        let files = [
+            URL(fileURLWithPath: "/tmp/Eligo example.html"),
+            URL(fileURLWithPath: "/tmp/Eligo example.htm"),
+            URL(fileURLWithPath: "/tmp/Eligo example.xhtml"),
+            try XCTUnwrap(URL(string: "file://LOCALHOST/tmp/Eligo%20example.HTML?preview=1#top"))
+        ]
+        for file in files {
+            for action in Action.allCases {
+                let f = try ActivationQueueFixture()
+                defer { f.cleanup() }
+                f.router.route(IncomingLink(url: file))
+                let task = try XCTUnwrap(f.routeTasks.first)
+                await task.value
+                let panel = try XCTUnwrap(f.panels.first)
+                let view = try f.chooserView(0)
+                let row = try XCTUnwrap(browserChooserRows(in: view).first)
+                let button = try XCTUnwrap(browserChooserPrivateButton(in: row))
+                XCTAssertNil(button.menu)
+                switch action {
+                case .normal:
+                    panel.sendEvent(chooserKeyEvent(keyCode: 36, characters: "\r", windowNumber: panel.windowNumber))
+                case .privateButton:
+                    button.performClick(nil)
+                case .shiftReturn:
+                    panel.sendEvent(chooserKeyEvent(keyCode: 36, characters: "\r", modifiers: .shift, windowNumber: panel.windowNumber))
+                case .shiftDigit:
+                    panel.sendEvent(chooserKeyEvent(keyCode: 18, characters: "!", modifiers: .shift, windowNumber: panel.windowNumber))
+                }
+                XCTAssertEqual(f.gecko.deliveredURLs, action == .normal ? [] : [file.absoluteString])
+                XCTAssertEqual(f.workspace.deliveredURLs, action == .normal ? [file] : [])
+                XCTAssertEqual(f.panels.count, 1)
+                f.clock.advance(to: 5)
+                XCTAssertEqual(f.completed, 1)
+            }
+        }
+    }
+
+    func testRemoteAndRelativeHTMLFilesKeepOnlyNormalOpening() async throws {
+        for string in ["file://server/share/a.html", "file:relative.html"] {
             let f = try ActivationQueueFixture()
             defer { f.cleanup() }
-            let file = URL(fileURLWithPath: "/tmp/Eligo example." + ext)
+            let file = try XCTUnwrap(URL(string: string))
             f.router.route(IncomingLink(url: file))
-            await f.routeTasks[0].value
+            let task = try XCTUnwrap(f.routeTasks.first)
+            await task.value
             let panel = try XCTUnwrap(f.panels.first)
             let view = try f.chooserView(0)
             let row = try XCTUnwrap(browserChooserRows(in: view).first)
@@ -920,6 +1143,53 @@ final class ActivationQueueIntegrationTests: XCTestCase {
         f.confirmFocus()
     }
 
+    func testCancelButtonDiscardsOnlyCurrentLinkAndAdvancesTheQueue() async throws {
+        try await checkCancelWithQueuedLink { f, panel in
+            let click = f.mouse.click(in: panel, at: f.clock.now + 1)
+            XCTAssertTrue(click.window === panel, "The mouse event must resolve to the displayed chooser window")
+            XCTAssertTrue(f.mouse.localHandlers.last?(click) === click)
+            f.mouse.globalHandlers.last?(click)
+        }
+    }
+
+    func testCancelButtonDiscardsFileAndAdvancesTheQueueEvenWithPinnedPreview() async throws {
+        try await checkCancelWithQueuedLink { _, panel in
+            try XCTUnwrap(findButton("chooser.expandLink", in: panel.contentView)).performClick(nil)
+            XCTAssertNotNil(panel.childWindows?.first)
+        }
+    }
+
+    private func checkCancelWithQueuedLink(prepare: (ActivationQueueFixture, NSPanel) throws -> Void) async throws {
+        let f = try ActivationQueueFixture()
+        defer { f.cleanup() }
+        let saved = f.router.deferLink(IncomingLink(url: URL(string: "https://example.com/saved")!))
+        let next = IncomingLink(url: URL(string: "https://example.com/next")!)
+        f.router.route(IncomingLink(url: URL(fileURLWithPath: "/tmp/local.html")))
+        f.router.route(next)
+        await (try XCTUnwrap(f.routeTasks.first)).value
+        let panel = try XCTUnwrap(f.panels.first)
+        XCTAssertNil(findButton("chooser.createRule", in: panel.contentView))
+        let cancel = try XCTUnwrap(findButton("chooser.cancel", in: panel.contentView))
+        try prepare(f, panel)
+        XCTAssertEqual(f.completed, 0)
+        let point = cancel.convert(NSPoint(x: cancel.bounds.midX, y: cancel.bounds.midY), to: nil)
+        XCTAssertTrue(panel.contentView?.hitTest(point) === cancel)
+        cancel.performClick(nil)
+
+        XCTAssertNil(panel.childWindows?.first)
+        XCTAssertEqual(f.completed, 1)
+        XCTAssertEqual(f.requests.last?.link, next)
+        await (try XCTUnwrap(f.routeTasks.last)).value
+        XCTAssertFalse(cancel.accessibilityPerformPress())
+        XCTAssertEqual(f.completed, 1)
+        let nextCancel = try XCTUnwrap(findButton("chooser.cancel", in: f.panels.last?.contentView))
+        XCTAssertTrue(nextCancel.accessibilityPerformPress())
+        XCTAssertEqual(f.completed, 2)
+        XCTAssertEqual(f.router.deferredLinkStore.items, [saved])
+        XCTAssertTrue(f.workspace.deliveredURLs.isEmpty)
+        XCTAssertTrue(f.gecko.deliveredURLs.isEmpty)
+    }
+
     func testOutsideClickWithQueuedLinkAdvancesThatLinkImmediately() async throws {
         let f = try ActivationQueueFixture()
         defer { f.cleanup() }
@@ -972,7 +1242,7 @@ final class ActivationQueueIntegrationTests: XCTestCase {
             routingPreferencesStore: f.routingPreferences,
             appLanguageStore: makeEnglishAppLanguageStore(),
             updateChecker: makeThrowawayTestUpdateChecker(),
-            router: f.router, activator: ImmediateTestActivator(), onQuit: {}
+            router: f.router, activator: ImmediateTestActivator(), statusItem: NSStatusItem(), onQuit: {}
         )
         let menu = menuController.menu
         menuController.menuNeedsUpdate(menu)
@@ -980,7 +1250,9 @@ final class ActivationQueueIntegrationTests: XCTestCase {
         XCTAssertEqual(rows.count, 2)
         XCTAssertEqual(rows.map { $0.representedObject as? DeferredID }, [idB, idA])
 
-        chooserC.onCancel?()
+        let cancel = try XCTUnwrap(findButton("chooser.cancel", in: chooserC))
+        cancel.performClick(nil)
+        XCTAssertEqual(f.router.deferredLinkStore.items.map(\.id), [idB, idA])
         for (id, url) in [(idB, urlB), (idA, urlA)] {
             menuController.menuNeedsUpdate(menu)
             menu.update()
@@ -990,7 +1262,8 @@ final class ActivationQueueIntegrationTests: XCTestCase {
             XCTAssertEqual(f.requests.last?.link.url, url)
             XCTAssertEqual(f.requests.last?.explicitDecisionRequired, true)
             await (try XCTUnwrap(f.routeTasks.last)).value
-            try f.chooserView(f.panels.count - 1).onCancel?()
+            XCTAssertFalse(cancel.accessibilityPerformPress())
+            try XCTUnwrap(findButton("chooser.cancel", in: f.panels.last?.contentView)).performClick(nil)
         }
         rows = deferredItems(in: menu)
         XCTAssertTrue(rows.isEmpty)
@@ -1012,6 +1285,10 @@ private final class ActivationQueueFixture {
     let repository: BrowserRepository
     let cleanPreferences: () -> Void
     let routingPreferences = makeIsolatedRoutingPreferencesStore()
+    let windowOrder: LinkWindowOrder
+    lazy var panelFocus = LinkPanelFocusController(system: system, schedule: clock.schedule,
+                                                  windowOrder: windowOrder,
+                                                  frontmost: { ControlledActivationApplication.eligo })
     lazy var activator = NSRunningApplicationActivator(system: system, now: { [clock] in clock.now }, schedule: clock.schedule)
     lazy var launcher = BrowserLauncher(workspace: workspace, geckoPrivateLauncher: gecko,
                                        schedule: clock.schedule, runningApplications: { _ in [] })
@@ -1020,14 +1297,25 @@ private final class ActivationQueueFixture {
     var panels: [NSPanel] = []
     var displayTimes: [TimeInterval] = []
     var displaysWindows = false
+    weak var presentedPanel: NSPanel?
+    private func recordPresentation(_ panel: NSPanel) {
+        panels.append(panel)
+        presentedPanel = panel
+        displayTimes.append(clock.now)
+    }
     lazy var chooser = ChooserWindowController(appLanguageStore: makeEnglishAppLanguageStore(), displayPanel: { [weak self] panel in
-        self?.panels.append(panel)
-        self?.displayTimes.append(self?.clock.now ?? -1)
-        if self?.displaysWindows == true {
-            NSApp.activate()
-            panel.makeKeyAndOrderFront(nil)
-        }
+        self?.recordPresentation(panel)
+        if self?.displaysWindows == true { panel.makeKeyAndOrderFront(nil) }
+    }, displayPanelWithoutFocus: { [weak self] panel in
+        self?.recordPresentation(panel)
+        if self?.displaysWindows == true { panel.orderFrontRegardless() }
+    }, isPanelVisible: { [weak self] panel in
+        self?.displaysWindows == true ? LinkPanel.isOnScreen(panel) : self?.presentedPanel === panel
     }, mouseEvents: mouse.events, now: { [clock] in clock.now }, pasteboard: board,
+    onWillDismiss: { [weak self] reason in
+        guard let self else { return }
+        panelFocus.panelWillClose(reason, hasQueuedLink: router.pendingCount > 0)
+    },
     onDeferLink: { [weak self] link in self?.router.deferLink(link) })
     lazy var coordinator = LinkRoutingCoordinator(
         browserRepository: repository, destinationLauncher: launcher, chooser: chooser,
@@ -1038,8 +1326,10 @@ private final class ActivationQueueFixture {
     var requests: [RoutingRequest] = []
     var completed: Int { requests.filter(\.finished).count }
 
-    init(browser: Browser = makeBrowser(name: "Firefox", bundleIdentifier: "org.mozilla.firefox"), initiallyEnabled: Bool = true) throws {
+    init(browser: Browser = makeBrowser(name: "Firefox", bundleIdentifier: "org.mozilla.firefox"), initiallyEnabled: Bool = true,
+         windowOrder: LinkWindowOrder = LinkWindowOrder()) throws {
         self.browser = browser
+        self.windowOrder = windowOrder
         let (preferences, cleanup) = makeIsolatedPreferences()
         cleanPreferences = cleanup
         try preferences.saveScannedBrowsers([browser], at: Date())
@@ -1047,9 +1337,15 @@ private final class ActivationQueueFixture {
         repository = BrowserRepository(scanner: StubBrowserScanner(result: []), preferences: preferences)
         router.setHandler { [weak self] request in
             guard let self else { return }
+            panelFocus.beginRequest(request)
             requests.append(request)
             routeTasks.append(coordinator.route(request))
         }
+    }
+    func installNormalRule() throws {
+        let rule = DomainRule(matcher: try DomainMatcher(host: "auto.example", includesSubdomains: false),
+                              destinationID: OpenDestinationID(browserID: browser.id, mode: .normal))
+        try routingPreferences.replace(with: RoutingSettings.default.replacing(rules: [rule]))
     }
     func enqueue(_ count: Int, source: LinkSource? = nil) {
         for index in 1...count { router.route(IncomingLink(url: URL(string: "https://example.com/\(index)")!, source: source)) }

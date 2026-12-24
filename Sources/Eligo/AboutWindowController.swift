@@ -5,15 +5,19 @@ import SwiftUI
 @MainActor
 final class AboutWindowController: NSWindowController {
     private let appLanguageStore: AppLanguageStore
+    private let applicationPresentationController: ApplicationPresentationController
     private var languageCancellable: AnyCancellable?
 
-    init(appLanguageStore: AppLanguageStore) {
+    init(appLanguageStore: AppLanguageStore,
+         applicationPresentationController: ApplicationPresentationController) {
         self.appLanguageStore = appLanguageStore
+        self.applicationPresentationController = applicationPresentationController
 
         let hostingController = NSHostingController(
             rootView: AboutView(appLanguageStore: appLanguageStore)
         )
-        let window = NSWindow(contentViewController: hostingController)
+        let window = EligoWindow(contentViewController: hostingController)
+        window.panelFocus = applicationPresentationController.panelFocus
         window.title = appLanguageStore.text("About Eligo")
         window.setContentSize(NSSize(width: 430, height: 560))
         window.styleMask = [.titled, .closable, .miniaturizable]
@@ -34,7 +38,7 @@ final class AboutWindowController: NSWindowController {
 
     func show() {
         guard let window else { return }
-        NSApp.activate(ignoringOtherApps: true)
+        applicationPresentationController.windowWillShow()
         window.makeKeyAndOrderFront(nil)
     }
 }

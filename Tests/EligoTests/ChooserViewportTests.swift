@@ -97,6 +97,43 @@ final class ChooserViewportTests: XCTestCase {
         }
     }
 
+    func testFooterFitsMinimumChooserWidthWithAndWithoutRuleAction() throws {
+        let safari = makeBrowser(name: "Safari", bundleIdentifier: "com.apple.Safari")
+        for language in [AppLanguage.english, .simplifiedChinese] {
+            for url in [URL(string: "https://example.com")!, URL(fileURLWithPath: "/tmp/page.html")] {
+                let view = ChooserView(
+                    link: IncomingLink(url: url), destinations: [OpenDestination(browser: safari, mode: .normal)],
+                    recentBrowserID: nil, language: language
+                )
+                view.onCancel = {}
+                view.onCreateRule = { _, _ in }
+                let window = NSWindow(contentRect: view.frame, styleMask: .borderless, backing: .buffered, defer: false)
+                window.isReleasedWhenClosed = false
+                defer { window.close() }
+                window.contentView = view
+                view.layoutSubtreeIfNeeded()
+
+                XCTAssertEqual(view.frame.size, NSSize(width: 268, height: 146))
+                let buttons = view.subviews.compactMap { $0 as? NSButton }
+                let cancel = try XCTUnwrap(buttons.first { $0.accessibilityIdentifier() == "chooser.cancel" })
+                let rule = buttons.first { $0.accessibilityIdentifier() == "chooser.createRule" }
+                XCTAssertEqual(cancel.accessibilityLabel(), language == .english ? "Cancel" : "取消")
+                XCTAssertTrue(cancel.attributedTitle.string.hasSuffix("Esc"))
+                XCTAssertEqual(rule == nil, url.isFileURL)
+                if let rule {
+                    XCTAssertTrue(rule.attributedTitle.string.hasSuffix("⌘↩"))
+                    XCTAssertEqual(rule.frame.midY, cancel.frame.midY)
+                    XCTAssertLessThan(rule.frame.maxX, cancel.frame.minX)
+                }
+                for button in [rule, cancel].compactMap({ $0 }) {
+                    XCTAssertTrue(view.bounds.contains(button.frame))
+                    XCTAssertGreaterThanOrEqual(button.frame.width, button.attributedTitle.size().width)
+                    XCTAssertTrue(view.hitTest(NSPoint(x: button.frame.midX, y: button.frame.midY)) === button)
+                }
+            }
+        }
+    }
+
     func testShortChooserStaysCompactAndSourceContextStaysOutsideTheScrollArea() throws {
         let plain = try makePresentation(rowCount: 1)
         let sourced = try makePresentation(rowCount: 1, source: .unknown)
@@ -125,6 +162,7 @@ final class ChooserViewportTests: XCTestCase {
         let controller = ChooserWindowController(
             appLanguageStore: makeEnglishAppLanguageStore(),
             displayPanel: { panels.append($0) },
+            isPanelVisible: { _ in true },
             screenGeometry: { (visibleFrame, NSPoint(x: visibleFrame.minX + 4, y: visibleFrame.minY + 4)) },
             mouseEvents: ChooserMouseEventSource().events
         )
@@ -160,6 +198,43 @@ final class ChooserViewportTests: XCTestCase {
             "Open Browser 29 normally, Chooser shortcut 1", "Open Browser 0 normally, Chooser shortcut 2"
         ])
         XCTAssertTrue(rows.allSatisfy { $0.visibleRect.contains($0.bounds) })
+    }
+
+    func testRecallingTheSameChooserFitsEachDisplayAndKeepsTheFocusedRowVisible() throws {
+        let browsers = (0..<30).map { makeBrowser(name: "Browser \($0)", bundleIdentifier: "test.browser.\($0)") }
+        let large = NSRect(x: 0, y: 0, width: 1280, height: 720)
+        let small = NSRect(x: -900, y: 100, width: 900, height: 500)
+        var screen = large
+        var displayed: NSPanel?
+        let controller = ChooserWindowController(
+            appLanguageStore: makeEnglishAppLanguageStore(),
+            displayPanel: { displayed = $0 },
+            isPanelVisible: { screen.contains($0.frame) },
+            screenGeometry: { (screen, NSPoint(x: screen.midX, y: screen.midY)) },
+            mouseEvents: ChooserMouseEventSource().events
+        )
+        controller.present(link: IncomingLink(url: URL(string: "https://example.com")!),
+                           destinations: DestinationCatalog(enabledBrowsers: browsers).destinations,
+                           recentBrowserID: browsers.last?.id) { _ in }
+        let panel = try XCTUnwrap(displayed)
+        let view = try XCTUnwrap(browserChooserView(in: panel.contentView))
+        defer { view.onCancel?() }
+        let row = try XCTUnwrap(browserChooserRows(in: view).last)
+        let cancel = try XCTUnwrap(view.subviews.first { $0.accessibilityIdentifier() == "chooser.cancel" })
+        XCTAssertTrue(panel.makeFirstResponder(row))
+        XCTAssertEqual(panel.frame.height, 704)
+        for target in [small, large] {
+            screen = target
+            displayed = nil
+            controller.bringToFront()
+            XCTAssertTrue(displayed === panel)
+            XCTAssertEqual(panel.maxSize, target.insetBy(dx: 8, dy: 8).size)
+            XCTAssertEqual(panel.frame.height, target.height - 16)
+            XCTAssertTrue(target.insetBy(dx: 8, dy: 8).contains(panel.frame))
+            XCTAssertTrue(target.contains(panel.convertToScreen(cancel.convert(cancel.bounds, to: nil))))
+            XCTAssertTrue(panel.firstResponder === row)
+            XCTAssertTrue(row.visibleRect.contains(row.bounds))
+        }
     }
 
     func testResizingKeepsTheSelectedLastRowVisibleWithoutChangingDocumentHeight() throws {
@@ -292,6 +367,7 @@ final class ChooserViewportTests: XCTestCase {
         let controller = ChooserWindowController(
             appLanguageStore: makeEnglishAppLanguageStore(),
             displayPanel: { displayedPanel = $0 },
+            isPanelVisible: { _ in true },
             screenGeometry: { (NSRect(x: 0, y: 0, width: 1280, height: 720), NSPoint(x: 640, y: 360)) },
             mouseEvents: ChooserMouseEventSource().events
         )

@@ -62,7 +62,8 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
                 updateChecker: updateChecker
             )
         )
-        let window = NSWindow(contentViewController: hostingController)
+        let window = EligoWindow(contentViewController: hostingController)
+        window.panelFocus = applicationPresentationController.panelFocus
         window.title = appLanguageStore.text("Eligo Settings")
         window.setContentSize(SettingsLayout.minimumSize)
         window.contentMinSize = SettingsLayout.minimumSize
@@ -95,6 +96,14 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         window.makeKeyAndOrderFront(nil)
     }
 
+    func showFromRecovery() {
+        show()
+        // Keep the current section and let an existing sheet retain its editor.
+        if selectedSection == .rules, window?.attachedSheet == nil {
+            sectionSelection.focusRuleSearch = true
+        }
+    }
+
     var pendingRuleContext: UserInteractionContext {
         UserInteractionContext(.ruleEditor, isInFront: { [weak self] in
             guard let window = self?.window else { return false }
@@ -118,6 +127,7 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
         guard let window = notification.object as? NSWindow else { return }
 
         defaultBrowserController.endObserving(for: window)
+        sectionSelection.focusRuleSearch = false
 
         // Synchronously drop all transient Rule Settings state and pending Chooser
         // requests. This is decoupled from the async visibility heuristic below,
@@ -188,4 +198,5 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 @MainActor
 final class SettingsSectionSelection: ObservableObject {
     @Published var section: SettingsSection = .general
+    @Published var focusRuleSearch = false
 }

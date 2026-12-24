@@ -15,7 +15,11 @@ private func applyCopyFeedback(_ copied: Bool, to button: NSButton, language: Ap
     if iconOnly {
         button.image = NSImage(systemSymbolName: symbol, accessibilityDescription: nil)?
             .withSymbolConfiguration(.init(pointSize: 12, weight: .medium))
-        button.toolTip = message
+        if let panel = button.window as? LinkPanel {
+            panel.setHelp(message, for: button)
+        } else {
+            button.toolTip = message
+        }
     } else {
         button.title = message
         button.image = copied ? NSImage(systemSymbolName: symbol, accessibilityDescription: nil) : nil
@@ -78,7 +82,7 @@ final class URLTitleView: NSView {
         expandButton.setAccessibilityIdentifier("chooser.expandLink")
         addSubview(warningIcon)
         addSubview(label)
-        toolTip = expandButton.toolTip
+        setAccessibilityHelp(expandButton.toolTip)
         updateCopyFeedback(copied: false)
     }
 
@@ -243,14 +247,13 @@ final class URLTitleView: NSView {
     }
 }
 
-private final class URLPreviewPanel: NSPanel {
+private final class URLPreviewPanel: LinkPanel {
     static let preferredSize = NSSize(width: 420, height: 188)
     private let onCopy: () -> Void
     private let onClose: () -> Void
     private let onOptionChanged: (Bool) -> Void
     private let copy = NSButton()
     private let language: AppLanguage
-    override var canBecomeKey: Bool { true }
 
     init(fullURL: String, language: AppLanguage, copied: Bool, onCopy: @escaping () -> Void,
          onClose: @escaping () -> Void, onOptionChanged: @escaping (Bool) -> Void) {
@@ -259,12 +262,7 @@ private final class URLPreviewPanel: NSPanel {
         self.onOptionChanged = onOptionChanged
         self.language = language
         let frame = NSRect(origin: .zero, size: Self.preferredSize)
-        super.init(contentRect: frame,
-            styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
-        isReleasedWhenClosed = false
-        isOpaque = false
-        backgroundColor = .clear
-        hasShadow = true
+        super.init(contentRect: frame)
         let content = NSVisualEffectView(frame: frame)
         content.material = .popover
         content.state = .active

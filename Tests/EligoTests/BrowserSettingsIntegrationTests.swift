@@ -53,16 +53,56 @@ final class BrowserSettingsIntegrationTests: XCTestCase {
         XCTAssertEqual(disabled.isAccessibilityEnabled?(), true)
     }
 
+    func testRecoveryFocusesRuleSearchWithoutChangingTheSettingsSection() async throws {
+        let app = NSApplication.shared
+        try XCTSkipUnless(app.isRunning && app.activationPolicy() != .prohibited, "需要可前置的 AppKit 事件循环")
+        let fixture = try BrowserSettingsFixture()
+        defer { fixture.cleanup() }
+        let presentation = ApplicationPresentationController()
+        let settings = SettingsWindowController(
+            browserRepository: fixture.repository, routingPreferencesStore: fixture.routing, appLanguageStore: fixture.language,
+            launchAtLoginController: LaunchAtLoginController(service: fixture.launchService),
+            defaultBrowserController: DefaultBrowserController(manager: fixture.defaultHandlers, bundleIdentifier: "test.eligo"),
+            applicationPresentationController: presentation,
+            updateChecker: makeTestUpdateChecker(userDefaults: fixture.defaults)
+        )
+        let window = try XCTUnwrap(settings.window)
+        defer { window.close() }
+        settings.showFromRecovery()
+        XCTAssertEqual(settings.selectedSection, .general)
+        XCTAssertFalse(settings.sectionSelectionForTesting.focusRuleSearch)
+        try await waitForSettingsUI {
+            window.isKeyWindow && NSWorkspace.shared.frontmostApplication?.processIdentifier == ProcessInfo.processInfo.processIdentifier
+        }
+        let request = RoutingRequest(link: IncomingLink(url: URL(string: "https://example.com")!)) {}
+        defer { request.finish() }
+        presentation.panelFocus.beginRequest(request)
+        presentation.panelFocus.panelWillClose(.action, hasQueuedLink: false)
+        XCTAssertFalse(window.canBecomeKey)
+        XCTAssertFalse(window.canBecomeMain)
+        window.orderOut(nil)
+        settings.selectedSection = .rules
+        settings.showFromRecovery()
+        try await waitForSettingsUI { window.isKeyWindow && window.firstResponder is NSTextView }
+        XCTAssertTrue(window.canBecomeMain)
+        XCTAssertEqual(settings.selectedSection, .rules)
+        XCTAssertFalse(settings.sectionSelectionForTesting.focusRuleSearch)
+        let editor = try XCTUnwrap(window.firstResponder as? NSTextView)
+        window.sendEvent(chooserKeyEvent(keyCode: 18, characters: "1", windowNumber: window.windowNumber))
+        XCTAssertEqual(editor.string, "1")
+    }
+
     func testMenuRecallsTheFrontmostNestedPasteSheetAndPreservesItsDraft() async throws {
         let app = NSApplication.shared
         try XCTSkipUnless(app.isRunning && app.activationPolicy() != .prohibited, "需要可前置的 AppKit 事件循环")
         let fixture = try BrowserSettingsFixture()
         defer { fixture.cleanup() }
+        let presentation = ApplicationPresentationController()
         let settings = SettingsWindowController(
             browserRepository: fixture.repository, routingPreferencesStore: fixture.routing, appLanguageStore: fixture.language,
             launchAtLoginController: LaunchAtLoginController(service: fixture.launchService),
             defaultBrowserController: DefaultBrowserController(manager: fixture.defaultHandlers, bundleIdentifier: "test.eligo"),
-            applicationPresentationController: ApplicationPresentationController(),
+            applicationPresentationController: presentation,
             updateChecker: makeTestUpdateChecker(userDefaults: fixture.defaults)
         )
         let window = try XCTUnwrap(settings.window)
@@ -77,12 +117,19 @@ final class BrowserSettingsIntegrationTests: XCTestCase {
         scope.session.editPasteText(pasteID: pasteID, text: "draft.example")
         try await waitForSettingsUI { scopeSheet.attachedSheet != nil }
         let pasteSheet = try XCTUnwrap(scopeSheet.attachedSheet)
+        try await waitForSettingsUI {
+            NSWorkspace.shared.frontmostApplication?.processIdentifier == ProcessInfo.processInfo.processIdentifier
+        }
 
         let router = URLRouter()
         let target = OpenDestination(browser: try XCTUnwrap(fixture.repository.enabledBrowsers.first), mode: .normal)
         router.setHandler { request in
+            presentation.panelFocus.beginRequest(request)
+            presentation.panelFocus.panelWillClose(.action, hasQueuedLink: false)
+            XCTAssertFalse(presentation.panelFocus.allowsInput(.keyDown, in: pasteSheet))
             request.enter(.awaitingUser(settings.pendingRuleContext))
             settings.requestRuleFromChooser(host: "pending.example", destination: target) { _ in request.finish() }
+            XCTAssertTrue(presentation.panelFocus.allowsInput(.keyDown, in: pasteSheet))
         }
         defer { router.setHandler(nil) }
         let controller = MenuBarController(onOpenSettings: {}, onRescanBrowsers: {}, onHelpSetDefaultBrowser: {},
@@ -167,7 +214,12 @@ final class BrowserSettingsIntegrationTests: XCTestCase {
             let originalSheet = try XCTUnwrap(window.attachedSheet)
 
             var panels: [NSPanel] = []
-            let chooser = ChooserWindowController(appLanguageStore: fixture.language, displayPanel: { panels.append($0) })
+            // Only the Settings sheets are on screen. Deliver keys to the current captured chooser.
+            weak var displayedPanel: NSPanel?
+            let chooser = ChooserWindowController(appLanguageStore: fixture.language, displayPanel: {
+                panels.append($0)
+                displayedPanel = $0
+            }, isPanelVisible: { $0 === displayedPanel })
             let launcher = RecordingDestinationLauncher(results: [true, true])
             let coordinator = LinkRoutingCoordinator(
                 browserRepository: fixture.repository, destinationLauncher: launcher, chooser: chooser,
@@ -1332,7 +1384,7 @@ private final class BrowserTestLaunchService: LaunchItemService {
 private final class BrowserTestApplication: ApplicationActivationPolicyControlling {
     func activationPolicy() -> NSApplication.ActivationPolicy { .regular }
     func setActivationPolicy(_ policy: NSApplication.ActivationPolicy) -> Bool { true }
-    func activate() {}
+    func activate(ignoringOtherApps flag: Bool) {}
 }
 
 @MainActor

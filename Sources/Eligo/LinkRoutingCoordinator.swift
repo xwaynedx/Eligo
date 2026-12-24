@@ -18,6 +18,7 @@ protocol BrowserChoosing: AnyObject {
 
     func presentRecovery(
         link: IncomingLink, message: String, actions: [ChooserRecoveryAction], copyAndOpenSettings: ChooserRecoveryAction,
+        preservingFocusOf browser: Browser?,
         onCancel: @escaping @MainActor @Sendable () -> Void
     )
 }
@@ -332,8 +333,10 @@ final class LinkRoutingCoordinator {
             message = appLanguageStore.format(destination.mode == .privateBrowsing
                 ? "%@ could not be opened in Private mode." : "%@ could not be opened.", destination.browser.name)
         }
+        let timedOut = unknown == .workspaceCallbackTimedOut || unknown == .forwardProcessTimedOut
         presentRecovery(message: message, primaryTitle: appLanguageStore.text(unknown == nil ? "Try Again" : "Open Again"),
-                        for: request, primaryIsDefault: unknown == nil, offersChooser: true) { [weak self] in
+                        for: request, primaryIsDefault: unknown == nil, offersChooser: true,
+                        preservingFocusOf: timedOut ? destination.browser : nil) { [weak self] in
             guard let self else { request.finish(); return }
             open(request, destinationID: destination.id, recordsManualSelection: recordsManualSelection)
         }
@@ -341,7 +344,7 @@ final class LinkRoutingCoordinator {
 
     private func presentRecovery(
         message: String, primaryTitle: String? = nil, for request: RoutingRequest,
-        primaryIsDefault: Bool = true, offersChooser: Bool = false,
+        primaryIsDefault: Bool = true, offersChooser: Bool = false, preservingFocusOf browser: Browser? = nil,
         action: (@MainActor () -> Void)? = nil
     ) {
         guard !request.finished else { return }
@@ -368,7 +371,8 @@ final class LinkRoutingCoordinator {
             self?.onOpenSettings()
             request.finish()
         }
-        chooser.presentRecovery(link: request.link, message: message, actions: actions, copyAndOpenSettings: settings) {
+        chooser.presentRecovery(link: request.link, message: message, actions: actions, copyAndOpenSettings: settings,
+                                preservingFocusOf: browser) {
             if request.isAwaiting(context) { request.finish() }
         }
     }

@@ -13,15 +13,25 @@ struct ChooserRecoveryAction {
     }
 }
 
+enum LinkPanelDismissal {
+    case cancel
+    case action
+    case replacement
+    case outsideClick
+}
+
 @MainActor
 final class ChooserWindowController: NSObject, NSWindowDelegate {
     private let appLanguageStore: AppLanguageStore
     private let displayPanel: @MainActor (NSPanel) -> Void
+    private let displayPanelWithoutFocus: @MainActor (NSPanel) -> Void
+    private let isPanelVisible: @MainActor (NSWindow) -> Bool
     private let screenGeometry: () -> (visibleFrame: NSRect, mouseLocation: NSPoint)
     private let mouseEvents: ChooserMouseEvents
     private let isStatusItemClick: @MainActor (NSEvent) -> Bool
     private let now: () -> TimeInterval
     private let pasteboard: any LinkCopyPasteboard
+    private let onWillDismiss: @MainActor (LinkPanelDismissal) -> Void
     private let onDeferLink: @MainActor (IncomingLink) -> Void
     private var clickMonitor: ChooserClickMonitor?
     private var panel: ChooserPanel?
@@ -32,20 +42,11 @@ final class ChooserWindowController: NSObject, NSWindowDelegate {
     private var currentLink: IncomingLink?
     private var isCompleting = false
 
-    private enum PresentationEnd {
-        case explicit
-        case replacement
-        case outsideClick
-
-        var defersLink: Bool { self == .outsideClick }
-    }
-
     init(
         appLanguageStore: AppLanguageStore,
-        displayPanel: @escaping @MainActor (NSPanel) -> Void = { panel in
-            NSApp.activate(ignoringOtherApps: true)
-            panel.makeKeyAndOrderFront(nil)
-        },
+        displayPanel: @escaping @MainActor (NSPanel) -> Void = { $0.makeKeyAndOrderFront(nil) },
+        displayPanelWithoutFocus: @escaping @MainActor (NSPanel) -> Void = { $0.orderFrontRegardless() },
+        isPanelVisible: @escaping @MainActor (NSWindow) -> Bool = LinkPanel.isOnScreen,
         screenGeometry: @escaping () -> (visibleFrame: NSRect, mouseLocation: NSPoint) = {
             let mouseLocation = NSEvent.mouseLocation
             let screen = NSScreen.screens.first { $0.frame.contains(mouseLocation) } ?? NSScreen.main
@@ -58,26 +59,36 @@ final class ChooserWindowController: NSObject, NSWindowDelegate {
         isStatusItemClick: @escaping @MainActor (NSEvent) -> Bool = { _ in false },
         now: @escaping () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
         pasteboard: any LinkCopyPasteboard = NSPasteboard.general,
+        onWillDismiss: @escaping @MainActor (LinkPanelDismissal) -> Void = { _ in },
         onDeferLink: @escaping @MainActor (IncomingLink) -> Void = { _ in }
     ) {
         self.appLanguageStore = appLanguageStore
         self.displayPanel = displayPanel
+        self.displayPanelWithoutFocus = displayPanelWithoutFocus
+        self.isPanelVisible = isPanelVisible
         self.screenGeometry = screenGeometry
         self.mouseEvents = mouseEvents
         self.isStatusItemClick = isStatusItemClick
         self.now = now
         self.pasteboard = pasteboard
+        self.onWillDismiss = onWillDismiss
         self.onDeferLink = onDeferLink
         super.init()
     }
 
     var isInFront: Bool {
         guard let panel else { return false }
-        return NSApp.isActive && (panel.isKeyWindow || panel.childWindows?.contains(where: \.isKeyWindow) == true)
+        if panel.isKeyWindow { return isPanelVisible(panel) }
+        return panel.childWindows?.contains { $0.isKeyWindow && isPanelVisible($0) } == true
     }
 
     func bringToFront() {
         guard let panel else { return }
+        if !isPanelVisible(panel), let size = currentChooserView?.preferredSize ?? currentRecoveryView?.fittingSize {
+            panel.dismissHelp()
+            fitAndPosition(panel, preferredSize: size)
+            panel.contentView?.layoutSubtreeIfNeeded()
+        }
         displayPanel(panel)
     }
 
@@ -105,7 +116,7 @@ final class ChooserWindowController: NSObject, NSWindowDelegate {
             pasteboard: pasteboard
         )
         let size = chooserView.preferredSize
-        let panel = ChooserPanel(contentRect: NSRect(origin: .zero, size: size))
+        let panel = ChooserPanel(contentRect: NSRect(origin: .zero, size: size), isPanelVisible: isPanelVisible)
         // ChooserView owns the Copy / Normal / Private order, including reverse Tab.
         panel.autorecalculatesKeyViewLoop = false
         panel.keyHandler = { [weak chooserView] event in
@@ -117,16 +128,16 @@ final class ChooserWindowController: NSObject, NSWindowDelegate {
 
         chooserView.onSelect = { [weak self, weak panel] browser in
             guard let self, let panel, self.panel === panel else { return }
-            self.finish(with: browser)
+            self.finish(with: browser, cause: .action)
         }
         chooserView.onCancel = { [weak self, weak panel] in
             guard let self, let panel, self.panel === panel else { return }
-            self.finish(with: nil)
+            self.finish(with: nil, cause: .cancel)
         }
         if let onRescan {
             chooserView.onRescan = { [weak self, weak panel] in
                 guard let self, let panel, self.panel === panel else { return }
-                tearDownPanel()
+                tearDownPanel(cause: .action)
                 selectionCompletion = nil
                 onRescan()
             }
@@ -136,7 +147,7 @@ final class ChooserWindowController: NSObject, NSWindowDelegate {
                 guard let self, let panel, self.panel === panel else { return }
                 // The route still owns the link while Settings edits its rule.
                 // Release the chooser without reporting cancellation to the queue.
-                self.tearDownPanel()
+                self.tearDownPanel(cause: .action)
                 self.selectionCompletion = nil
                 onCreateRule(host, destination)
             }
@@ -148,18 +159,19 @@ final class ChooserWindowController: NSObject, NSWindowDelegate {
 
     func presentRecovery(
         link: IncomingLink, message: String, actions: [ChooserRecoveryAction], copyAndOpenSettings: ChooserRecoveryAction,
+        preservingFocusOf browser: Browser? = nil,
         onCancel: @escaping @MainActor @Sendable () -> Void
     ) {
         cancelCurrentPresentation()
         recoveryCancelHandler = onCancel
         currentLink = link
         let view = ChooserRecoveryView(link: link, message: message, language: appLanguageStore.language, pasteboard: pasteboard)
-        let panel = ChooserPanel(contentRect: .zero)
+        let panel = ChooserPanel(contentRect: .zero, isPanelVisible: isPanelVisible)
         panel.autorecalculatesKeyViewLoop = false
-        func perform(_ action: @escaping @MainActor @Sendable () -> Void) -> () -> Void {
+        func perform(_ action: @escaping @MainActor @Sendable () -> Void, cause: LinkPanelDismissal = .action) -> () -> Void {
             { [weak self, weak panel] in
                 guard let self, let panel, self.panel === panel else { return }
-                self.finishRecovery(executing: action)
+                self.finishRecovery(executing: action, cause: cause)
             }
         }
         for action in actions {
@@ -170,7 +182,7 @@ final class ChooserWindowController: NSObject, NSWindowDelegate {
             guard let self, let panel, self.panel === panel, let view else { return }
             if view.titleView.copyLink() { openSettings() }
         }
-        let cancel = perform(onCancel)
+        let cancel = perform(onCancel, cause: .cancel)
         view.addAction(appLanguageStore.text("Cancel"), perform: cancel)
         view.configureKeyboardFocusLoop()
         panel.keyHandler = { [weak view] event in
@@ -181,15 +193,16 @@ final class ChooserWindowController: NSObject, NSWindowDelegate {
             return false
         }
         AppLog.chooser.info("Showing recovery action: \(message, privacy: .public)")
-        show(panel, contentView: view, size: view.fittingSize)
+        show(panel, contentView: view, size: view.fittingSize, preservingFocusOf: browser)
     }
 
     func windowDidResignKey(_ notification: Notification) {
         guard !isCompleting, let window = notification.object as? NSWindow, window === panel else { return }
+        panel?.dismissHelp()
         AppLog.chooser.info("Pending link retained after passive focus loss")
     }
 
-    private func cancelCurrentPresentation(_ cause: PresentationEnd = .replacement) {
+    private func cancelCurrentPresentation(_ cause: LinkPanelDismissal = .replacement) {
         if selectionCompletion != nil {
             finish(with: nil, cause: cause)
         } else if let recoveryCancelHandler {
@@ -197,7 +210,7 @@ final class ChooserWindowController: NSObject, NSWindowDelegate {
         }
     }
 
-    private func finish(with destination: OpenDestination?, cause: PresentationEnd = .explicit) {
+    private func finish(with destination: OpenDestination?, cause: LinkPanelDismissal) {
         guard !isCompleting else { return }
         isCompleting = true
         let completion = selectionCompletion
@@ -205,7 +218,7 @@ final class ChooserWindowController: NSObject, NSWindowDelegate {
 
         if let destination {
             AppLog.chooser.info("Chooser selected destination: \(destination.browser.name, privacy: .public)")
-        } else if cause.defersLink {
+        } else if cause == .outsideClick {
             AppLog.chooser.info("Chooser deferred")
         } else {
             AppLog.chooser.info("Chooser cancelled")
@@ -215,7 +228,7 @@ final class ChooserWindowController: NSObject, NSWindowDelegate {
         completion?(destination)
     }
 
-    private func finishRecovery(executing action: @MainActor @Sendable () -> Void, cause: PresentationEnd = .explicit) {
+    private func finishRecovery(executing action: @MainActor @Sendable () -> Void, cause: LinkPanelDismissal) {
         guard !isCompleting else { return }
         isCompleting = true
         endPresentationState(cause: cause)
@@ -224,14 +237,14 @@ final class ChooserWindowController: NSObject, NSWindowDelegate {
         action()
     }
 
-    private func endPresentationState(cause: PresentationEnd) {
-        let deferredLink = cause.defersLink ? currentLink : nil
-        let closingPanel = tearDownPanel(orderingOut: !cause.defersLink)
+    private func endPresentationState(cause: LinkPanelDismissal) {
+        let deferredLink = cause == .outsideClick ? currentLink : nil
+        let closingPanel = tearDownPanel(cause: cause)
 
         selectionCompletion = nil
         recoveryCancelHandler = nil
 
-        if let closingPanel, cause.defersLink {
+        if let closingPanel, cause == .outsideClick {
             fadeOutAndOrderOut(closingPanel)
         }
         if let deferredLink {
@@ -240,8 +253,10 @@ final class ChooserWindowController: NSObject, NSWindowDelegate {
     }
 
     @discardableResult
-    private func tearDownPanel(orderingOut: Bool = true) -> ChooserPanel? {
+    private func tearDownPanel(cause: LinkPanelDismissal) -> ChooserPanel? {
+        onWillDismiss(cause)
         clickMonitor = nil
+        panel?.dismissHelp()
         if let chooserView = currentChooserView {
             chooserView.closeURLPreview()
             chooserView.onSelect = nil
@@ -255,8 +270,8 @@ final class ChooserWindowController: NSObject, NSWindowDelegate {
         panel?.keyHandler = nil
         panel?.flagsChangedHandler = nil
         let closingPanel = panel
-        if orderingOut {
-            closingPanel?.orderOut(nil)
+        if cause != .outsideClick, let closingPanel {
+            LinkWindowOrder.orderOutPreservingSheetOrder(closingPanel)
         }
         closingPanel?.delegate = nil
         panel = nil
@@ -276,19 +291,24 @@ final class ChooserWindowController: NSObject, NSWindowDelegate {
         })
     }
 
-    private func show(_ panel: ChooserPanel, contentView: NSView, size: NSSize) {
+    private func fitAndPosition(_ panel: ChooserPanel, preferredSize: NSSize) {
         let geometry = screenGeometry()
         let maximumSize = NSSize(
             width: max(1, geometry.visibleFrame.width - 16),
             height: max(1, geometry.visibleFrame.height - 16)
         )
-        let fittedSize = NSSize(width: min(size.width, maximumSize.width), height: min(size.height, maximumSize.height))
+        let fittedSize = NSSize(width: min(preferredSize.width, maximumSize.width),
+                                height: min(preferredSize.height, maximumSize.height))
         panel.maxSize = maximumSize
         panel.setContentSize(fittedSize)
-        contentView.setFrameSize(fittedSize)
+        panel.setFrameOrigin(Self.position(for: fittedSize, visibleFrame: geometry.visibleFrame, mouseLocation: geometry.mouseLocation))
+    }
+
+    private func show(_ panel: ChooserPanel, contentView: NSView, size: NSSize, preservingFocusOf browser: Browser? = nil) {
+        fitAndPosition(panel, preferredSize: size)
+        contentView.setFrameSize(panel.frame.size)
         panel.delegate = self
         panel.contentView = RoundedClipView(contentView: contentView, cornerRadius: 14)
-        panel.setFrameOrigin(Self.position(for: fittedSize, visibleFrame: geometry.visibleFrame, mouseLocation: geometry.mouseLocation))
         panel.contentView?.layoutSubtreeIfNeeded()
         panel.alphaValue = 0
         self.panel = panel
@@ -302,7 +322,15 @@ final class ChooserWindowController: NSObject, NSWindowDelegate {
             guard let self, let panel, self.panel === panel else { return }
             self.cancelCurrentPresentation(.outsideClick)
         }
-        displayPanel(panel)
+        // The recipient can be frontmost before its open callback times out.
+        // Explicit menu recall still takes keyboard focus via bringToFront().
+        if let browser, let front = NSWorkspace.shared.frontmostApplication,
+           front.bundleIdentifier == browser.bundleIdentifier,
+           front.bundleURL?.resolvingSymlinksInPath() == browser.appURL.resolvingSymlinksInPath() {
+            displayPanelWithoutFocus(panel)
+        } else {
+            displayPanel(panel)
+        }
         panel.makeFirstResponder(contentView)
         NSAnimationContext.runAnimationGroup { context in
             context.duration = 0.12
@@ -338,6 +366,7 @@ private final class ChooserRecoveryView: NSVisualEffectView {
     private var defaultButton: RecoveryButton?
 
     override var acceptsFirstResponder: Bool { true }
+    override var needsPanelToBecomeKey: Bool { true }
 
     init(link: IncomingLink, message: String, language: AppLanguage, pasteboard: any LinkCopyPasteboard) {
         titleView = URLTitleView(displayURL: ChooserView.displayURL(for: link.url), fullURL: link.url.absoluteString,
@@ -452,27 +481,73 @@ private final class RecoveryButton: ChooserActionButton {
     @objc private func run() { perform() }
 }
 
-private final class ChooserPanel: NSPanel {
-    var keyHandler: ((NSEvent) -> Bool)?
-    var flagsChangedHandler: ((NSEvent) -> Bool)?
+/// Shared by the chooser, recovery and link preview, including in another app's full-screen Space.
+class LinkPanel: NSPanel {
+    private let isPanelVisible: @MainActor (NSWindow) -> Bool
 
-    init(contentRect: NSRect) {
-        super.init(contentRect: contentRect, styleMask: [.borderless], backing: .buffered, defer: false)
+    static func isOnScreen(_ window: NSWindow) -> Bool {
+        window.isVisible && window.isOnActiveSpace && window.occlusionState.contains(.visible)
+    }
+
+    init(contentRect: NSRect, isPanelVisible: @escaping @MainActor (NSWindow) -> Bool = LinkPanel.isOnScreen) {
+        self.isPanelVisible = isPanelVisible
+        super.init(contentRect: contentRect, styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
         isOpaque = false
         backgroundColor = .clear
         hasShadow = true
         level = .floating
         collectionBehavior = [.canJoinAllSpaces, .transient, .fullScreenAuxiliary]
         hidesOnDeactivate = false
+        allowsToolTipsWhenApplicationIsInactive = true
         isReleasedWhenClosed = false
     }
 
-    override var canBecomeKey: Bool {
-        true
+    override var canBecomeKey: Bool { true }
+    var isVisibleForInput: Bool { isPanelVisible(self) }
+
+    func setHelp(_ text: String, for view: NSView) {
+        (contentView as? RoundedClipView)?.setHelp(text, for: view)
     }
+
+    func dismissHelp() {
+        (contentView as? RoundedClipView)?.dismissHelp()
+    }
+
+    // A panel can still own the keyboard while it is off the current Space.
+    // Filter before AppKit dispatches to a focused row, button or default action.
+    override func sendEvent(_ event: NSEvent) {
+        switch event.type {
+        case .flagsChanged:
+            // An Option release must end a temporary preview even off the current Space.
+            if event.modifierFlags.contains(.option) && !isVisibleForInput { return }
+        case .keyDown, .keyUp:
+            if event.keyCode != ChooserKeyTranslator.escape && !isVisibleForInput { return }
+        default: break
+        }
+        super.sendEvent(event)
+    }
+
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        if event.keyCode != ChooserKeyTranslator.escape && !isVisibleForInput { return true }
+        return super.performKeyEquivalent(with: event)
+    }
+}
+
+private final class ChooserPanel: LinkPanel {
+    var keyHandler: ((NSEvent) -> Bool)?
+    var flagsChangedHandler: ((NSEvent) -> Bool)?
 
     override var canBecomeMain: Bool {
         true
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        switch event.type {
+        case .keyDown, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel:
+            dismissHelp()
+        default: break
+        }
+        super.sendEvent(event)
     }
 
     override func keyDown(with event: NSEvent) {
@@ -484,8 +559,15 @@ private final class ChooserPanel: NSPanel {
     }
 
     override func performKeyEquivalent(with event: NSEvent) -> Bool {
-        if ChooserKeyTranslator.isConfirm(event.keyCode),
-           keyHandler?(event) == true { return true }
+        if ChooserKeyTranslator.isConfirm(event.keyCode) {
+            guard isVisibleForInput else { return true }
+            if keyHandler?(event) == true { return true }
+        }
+        // Do not let untargeted Edit menu shortcuts reach a Settings field editor.
+        if event.modifierFlags.contains(.command),
+           let key = event.charactersIgnoringModifiers?.lowercased(), ["x", "c", "v", "a"].contains(key) {
+            return true
+        }
         return super.performKeyEquivalent(with: event)
     }
 
@@ -498,7 +580,51 @@ private final class ChooserPanel: NSPanel {
     }
 }
 
+// AppKit can put its own help window outside the full-screen Space. Keep the
+// hint inside the link panel so it shares the panel's visibility and focus.
+final class PanelHelpView: NSVisualEffectView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    init(text: String, near point: NSPoint, in bounds: NSRect) {
+        let label = NSTextField(wrappingLabelWithString: text)
+        label.font = .toolTipsFont(ofSize: 0)
+        label.preferredMaxLayoutWidth = bounds.width - 28
+        label.lineBreakMode = .byCharWrapping
+        // Leave room for the label padding and the panel's rounded edges.
+        let maximumHeight = bounds.height - 22
+        if label.intrinsicContentSize.height > maximumHeight {
+            label.font = .toolTipsFont(ofSize: NSFont.systemFontSize(for: .mini))
+        }
+        // Keep both ends of a long rule hint, including its destination and mode.
+        var retained = text.count / 2
+        while label.intrinsicContentSize.height > maximumHeight && retained > 0 {
+            retained /= 2
+            label.stringValue = "\(text.prefix(retained))…\(text.suffix(retained))"
+        }
+        label.setFrameSize(label.intrinsicContentSize)
+        label.setFrameOrigin(NSPoint(x: 8, y: 5))
+        let size = NSSize(width: label.frame.width + 16, height: label.frame.height + 10)
+        let x = min(max(point.x - size.width / 2, 6), bounds.maxX - size.width - 6)
+        let below = point.y - size.height - 16
+        let y = below >= 6 ? below : min(point.y + 16, bounds.maxY - size.height - 6)
+        super.init(frame: NSRect(origin: NSPoint(x: x, y: y), size: size))
+        material = .toolTip
+        state = .active
+        blendingMode = .withinWindow
+        wantsLayer = true
+        layer?.cornerRadius = 6
+        layer?.masksToBounds = true
+        addSubview(label)
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+}
+
 private final class RoundedClipView: NSView {
+    private var hoveredArea: NSTrackingArea?
+    private var helpTimer: Timer?
+    private var help: PanelHelpView?
+
     init(contentView: NSView, cornerRadius: CGFloat) {
         super.init(frame: contentView.frame)
         wantsLayer = true
@@ -510,6 +636,7 @@ private final class RoundedClipView: NSView {
 
         contentView.translatesAutoresizingMaskIntoConstraints = false
         addSubview(contentView)
+        installHelp(in: contentView)
 
         NSLayoutConstraint.activate([
             contentView.topAnchor.constraint(equalTo: topAnchor),
@@ -521,5 +648,50 @@ private final class RoundedClipView: NSView {
 
     required init?(coder: NSCoder) {
         fatalError("init(coder:) has not been implemented")
+    }
+
+    func setHelp(_ text: String, for view: NSView) {
+        if let old = view.trackingAreas.first(where: { $0.owner === self }) {
+            if old === hoveredArea { dismissHelp() }
+            view.removeTrackingArea(old)
+        }
+        view.addTrackingArea(NSTrackingArea(rect: .zero, options: [.activeInKeyWindow, .mouseEnteredAndExited, .inVisibleRect],
+                                            owner: self, userInfo: ["text": text]))
+    }
+
+    private func installHelp(in view: NSView) {
+        if let text = view.toolTip {
+            view.toolTip = nil
+            if view.accessibilityHelp() == nil { view.setAccessibilityHelp(text) }
+            setHelp(text, for: view)
+        }
+        view.subviews.forEach { installHelp(in: $0) }
+    }
+
+    override func mouseEntered(with event: NSEvent) {
+        guard let area = event.trackingArea, let text = area.userInfo?["text"] as? String else { return }
+        dismissHelp()
+        hoveredArea = area
+        helpTimer = Timer.scheduledTimer(withTimeInterval: 0.6, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, let panel = self.window as? LinkPanel, panel.isKeyWindow, panel.isVisibleForInput else { return }
+                let point = self.convert(panel.mouseLocationOutsideOfEventStream, from: nil)
+                let hint = PanelHelpView(text: text, near: point, in: self.bounds)
+                self.addSubview(hint)
+                self.help = hint
+            }
+        }
+    }
+
+    override func mouseExited(with event: NSEvent) {
+        if event.trackingArea === hoveredArea { dismissHelp() }
+    }
+
+    func dismissHelp() {
+        helpTimer?.invalidate()
+        helpTimer = nil
+        hoveredArea = nil
+        help?.removeFromSuperview()
+        help = nil
     }
 }

@@ -3,8 +3,11 @@ import Combine
 
 @MainActor
 final class MenuBarController: NSObject, NSMenuDelegate {
+    private static let visibleDeferredLinkLimit = 10
     private let router: URLRouter
     private let activator: any ApplicationActivating
+    private let presentClearConfirmation: (NSAlert) -> NSApplication.ModalResponse
+    private weak var clearConfirmationWindow: NSWindow?
     private var pendingItems: [NSMenuItem] = []
     let menu = NSMenu()
     private let statusItem: NSStatusItem
@@ -39,7 +42,14 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         appLanguageStore: AppLanguageStore,
         updateChecker: UpdateChecker,
         router: URLRouter, activator: any ApplicationActivating,
+        statusItem: NSStatusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength),
         urlOpener: @escaping (URL) -> Void = { NSWorkspace.shared.open($0) },
+        presentClearConfirmation: @escaping (NSAlert) -> NSApplication.ModalResponse = { alert in
+            // A status item can open its menu while another app still receives keystrokes.
+            NSApp.activate(ignoringOtherApps: true)
+            alert.window.makeKeyAndOrderFront(nil)
+            return alert.runModal()
+        },
         onQuit: @escaping () -> Void
     ) {
         self.router = router
@@ -48,7 +58,8 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         self.appLanguageStore = appLanguageStore
         self.updateChecker = updateChecker
         self.urlOpener = urlOpener
-        statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
+        self.presentClearConfirmation = presentClearConfirmation
+        self.statusItem = statusItem
         settingsItem = MenuActionItem(title: appLanguageStore.text("Settings"), actionHandler: onOpenSettings)
         alwaysShowChooserItem = NSMenuItem(title: appLanguageStore.text("Always Show Chooser"), action: nil, keyEquivalent: "")
         rescanBrowsersItem = MenuActionItem(title: appLanguageStore.text("Rescan Browsers"), actionHandler: onRescanBrowsers)
@@ -117,11 +128,13 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         return true
     }
 
-    func isStatusItemClick(_ event: NSEvent) -> Bool {
+    func isMenuInteraction(in eventWindow: NSWindow?, at location: NSPoint) -> Bool {
+        // Confirming a menu action must not defer the active chooser or recovery panel.
+        if let clearConfirmationWindow, eventWindow === clearConfirmationWindow { return true }
         guard let button = statusItem.button, let window = button.window else { return false }
-        if event.window === window { return true }
+        if eventWindow === window { return true }
         let rect = window.convertToScreen(button.convert(button.bounds, to: nil))
-        return event.window == nil && rect.contains(event.locationInWindow)
+        return eventWindow == nil && rect.contains(location)
     }
 
     private func updatePendingItems(in menu: NSMenu, language pendingLanguage: AppLanguage? = nil) {
@@ -156,29 +169,51 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             default: break
             }
         }
-        if !deferredLinks.isEmpty {
-            let hostCounts = deferredLinks.reduce(into: [String: Int]()) { counts, deferred in
-                guard !deferred.link.url.isFileURL else { return }
-                counts[deferredHost(for: deferred.link.url), default: 0] += 1
-            }
-            for deferred in deferredLinks {
-                let includePath = !deferred.link.url.isFileURL && hostCounts[deferredHost(for: deferred.link.url)] != 1
-                let item = NSMenuItem(
-                    title: deferredMenuTitle(for: deferred.link, includePath: includePath, language: language),
-                    action: #selector(recallDeferredLink(_:)), keyEquivalent: ""
-                )
-                item.target = self
-                item.representedObject = deferred.id
-                item.toolTip = deferred.link.url.absoluteString
-                item.isEnabled = router.activeRequestID == nil
-                pendingItems.append(item)
-            }
-            let boundary = NSMenuItem(title: appLanguageStore.text("Deferred links are cleared when Eligo quits.", for: language), action: nil, keyEquivalent: "")
-            boundary.isEnabled = false
-            pendingItems.append(boundary)
-        }
+        if !deferredLinks.isEmpty { appendDeferredItems(deferredLinks, language: language) }
         if !pendingItems.isEmpty { pendingItems.append(.separator()) }
         for (index, item) in pendingItems.enumerated() { menu.insertItem(item, at: index) }
+    }
+
+    private func appendDeferredItems(_ links: [DeferredLink], language: AppLanguage) {
+        let hostCounts = links.reduce(into: [String: Int]()) { counts, deferred in
+            guard !deferred.link.url.isFileURL else { return }
+            counts[deferredHost(for: deferred.link.url), default: 0] += 1
+        }
+        func recallItem(_ deferred: DeferredLink) -> NSMenuItem {
+            let url = deferred.link.url
+            let includePath = !url.isFileURL && hostCounts[deferredHost(for: url)] != 1
+            let item = NSMenuItem(
+                title: deferredMenuTitle(for: deferred.link, includePath: includePath, language: language),
+                action: #selector(recallDeferredLink(_:)), keyEquivalent: ""
+            )
+            item.target = self
+            item.representedObject = deferred.id
+            item.toolTip = url.absoluteString
+            item.isEnabled = router.activeRequestID == nil
+            return item
+        }
+        for link in links.prefix(Self.visibleDeferredLinkLimit) {
+            pendingItems.append(recallItem(link))
+        }
+        let earlier = links.dropFirst(Self.visibleDeferredLinkLimit)
+        if !earlier.isEmpty {
+            let title = earlier.count == 1 ? appLanguageStore.text("1 Earlier Link", for: language)
+                : String(format: appLanguageStore.text("%ld Earlier Links", for: language), earlier.count)
+            let submenu = NSMenu(title: title)
+            for link in earlier { submenu.addItem(recallItem(link)) }
+            let item = NSMenuItem(title: title, action: nil, keyEquivalent: "")
+            item.submenu = submenu
+            pendingItems.append(item)
+        }
+        let clear = NSMenuItem(
+            title: appLanguageStore.text("Clear All Deferred Links…", for: language),
+            action: #selector(clearDeferredLinks(_:)), keyEquivalent: ""
+        )
+        clear.target = self
+        pendingItems.append(clear)
+        let boundary = NSMenuItem(title: appLanguageStore.text("Deferred links are cleared when Eligo quits.", for: language), action: nil, keyEquivalent: "")
+        boundary.isEnabled = false
+        pendingItems.append(boundary)
     }
 
     private func deferredMenuTitle(for link: IncomingLink, includePath: Bool, language: AppLanguage) -> String {
@@ -214,6 +249,26 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     @objc private func recallDeferredLink(_ sender: NSMenuItem) {
         guard let deferredID = sender.representedObject as? DeferredID else { return }
         _ = router.recallDeferredLink(id: deferredID)
+    }
+
+    @objc private func clearDeferredLinks(_ sender: NSMenuItem) {
+        guard sender.menu === menu, clearConfirmationWindow == nil else { return }
+        // The modal run loop can receive new links while the user is deciding.
+        let ids = Set(router.deferredLinkStore.items.map(\.id))
+        let alert = NSAlert()
+        alert.messageText = ids.count == 1 ? appLanguageStore.text("Clear 1 deferred link?")
+            : appLanguageStore.format("Clear %ld deferred links?", ids.count)
+        alert.informativeText = appLanguageStore.text("This can’t be undone. The current link and queued links will be kept.")
+        alert.addButton(withTitle: appLanguageStore.text("Cancel")).keyEquivalent = "\u{1b}"
+        let clear = alert.addButton(withTitle: appLanguageStore.text("Clear"))
+        clear.hasDestructiveAction = true
+        clear.keyEquivalent = ""
+        alert.window.level = .modalPanel
+        clearConfirmationWindow = alert.window
+        defer { clearConfirmationWindow = nil }
+        if presentClearConfirmation(alert) == .alertSecondButtonReturn {
+            router.clearDeferredLinks(ids)
+        }
     }
 
     @objc private func toggleAlwaysShowChooser() {

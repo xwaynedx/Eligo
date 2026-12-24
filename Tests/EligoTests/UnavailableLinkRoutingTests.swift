@@ -636,6 +636,7 @@ private final class DiscoveryChooser: BrowserChoosing {
     }
 
     func presentRecovery(link: IncomingLink, message: String, actions: [ChooserRecoveryAction], copyAndOpenSettings: ChooserRecoveryAction,
+                         preservingFocusOf browser: Browser?,
                          onCancel: @escaping @MainActor @Sendable () -> Void) {
         self.message = message
         recoveryMayHaveBeenOpened = link.mayHaveBeenOpened

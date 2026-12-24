@@ -28,6 +28,7 @@ final class RoutingRequest {
     let id: RequestID
     private(set) var link: IncomingLink
     let explicitDecisionRequired: Bool
+    let isQueueContinuation: Bool
     private(set) var phase: RequestPhase = .preparingScan
     private var completion: (@MainActor () -> Void)?
     private let phaseChanged: @MainActor () -> Void
@@ -36,11 +37,13 @@ final class RoutingRequest {
     var finished: Bool { completion == nil }
 
     init(id: RequestID = RequestID(), link: IncomingLink, explicitDecisionRequired: Bool = false,
+         isQueueContinuation: Bool = false,
          phaseChanged: @escaping @MainActor () -> Void = {},
          completion: @escaping @MainActor () -> Void) {
         self.id = id
         self.link = link
         self.explicitDecisionRequired = explicitDecisionRequired
+        self.isQueueContinuation = isQueueContinuation
         self.phaseChanged = phaseChanged
         self.completion = completion
     }
@@ -107,6 +110,11 @@ final class URLRouter {
         return deferred
     }
 
+    func clearDeferredLinks(_ ids: Set<DeferredID>) {
+        deferredLinkStore.remove(ids)
+        stateChanged?()
+    }
+
     @discardableResult
     func recallDeferredLink(id: DeferredID) -> Bool {
         guard active == nil, handler != nil, let deferred = deferredLinkStore.consume(id) else { return false }
@@ -128,15 +136,16 @@ final class URLRouter {
         stateChanged?()
     }
 
-    private func processNextIfNeeded() {
+    private func processNextIfNeeded(continuingQueue: Bool = false) {
         guard active == nil, !pendingLinks.isEmpty, handler != nil else { return }
-        start(pendingLinks.removeFirst(), explicitDecisionRequired: false)
+        start(pendingLinks.removeFirst(), isQueueContinuation: continuingQueue)
     }
 
-    private func start(_ link: IncomingLink, explicitDecisionRequired: Bool) {
+    private func start(_ link: IncomingLink, explicitDecisionRequired: Bool = false, isQueueContinuation: Bool = false) {
         guard let handler else { return }
         let id = RequestID()
-        let request = RoutingRequest(id: id, link: link, explicitDecisionRequired: explicitDecisionRequired, phaseChanged: { [weak self] in
+        let request = RoutingRequest(id: id, link: link, explicitDecisionRequired: explicitDecisionRequired,
+                                     isQueueContinuation: isQueueContinuation, phaseChanged: { [weak self] in
             self?.stateChanged?()
         }) { [weak self] in self?.finishRequestIfNeeded(requestID: id) }
         active = request
@@ -146,20 +155,12 @@ final class URLRouter {
     private func finishRequestIfNeeded(requestID: RequestID) {
         guard activeRequestID == requestID else { return }
         active = nil
-        processNextIfNeeded()
+        // A successor may have arrived while the previous browser was activating.
+        processNextIfNeeded(continuingQueue: true)
         stateChanged?()
     }
 
     static func isSupported(_ url: URL) -> Bool {
-        guard let scheme = url.scheme?.lowercased() else { return false }
-        if scheme == "http" || scheme == "https" {
-            return true
-        }
-
-        guard url.isFileURL else {
-            return false
-        }
-
-        return ["html", "htm", "xhtml"].contains(url.pathExtension.lowercased())
+        url.isSupportedLink
     }
 }
