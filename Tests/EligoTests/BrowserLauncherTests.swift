@@ -495,15 +495,19 @@ final class BrowserLauncherTests: XCTestCase {
     }
 
     func testForwarderKeepsExitCodeSignalAndTimeoutDistinct() async throws {
-        for (command, expected) in [("exit 23", UnknownDeliveryReason.processExitedUnconfirmed(exitCode: 23)),
-                                    ("kill -TERM $$", .processTerminatedBySignal(signal: SIGTERM)),
-                                    ("exec /bin/sleep 1", .forwardProcessTimedOut)] {
+        // Use the normal launch budget for exit reporting. Only the sleeping child should race a short deadline.
+        let cases: [(command: String, timeout: TimeInterval, expected: UnknownDeliveryReason)] = [
+            ("exit 23", 4, .processExitedUnconfirmed(exitCode: 23)),
+            ("kill -TERM $$", 4, .processTerminatedBySignal(signal: SIGTERM)),
+            ("exec /bin/sleep 30", 0.3, .forwardProcessTimedOut)
+        ]
+        for (command, timeout, expected) in cases {
             let launcher = GeckoPrivateProcessLauncher(runningApplications: { _ in [.current] }, executableResolver: { _ in URL(fileURLWithPath: "/bin/sh") })
             let outcome = await withCheckedContinuation { continuation in
                 launcher.openPrivateWindow(at: URL(fileURLWithPath: "/tmp"), bundleIdentifier: "test.browser",
-                                           arguments: ["-c", command], timeout: 0.3) { continuation.resume(returning: $0) }
+                                           arguments: ["-c", command], timeout: timeout) { continuation.resume(returning: $0) }
             }
-            XCTAssertEqual(outcome, .deliveryUnknown(expected))
+            XCTAssertEqual(outcome, .deliveryUnknown(expected), "\(command) (timeout: \(timeout)s)")
         }
     }
 
@@ -574,7 +578,7 @@ final class BrowserLauncherTests: XCTestCase {
     func testProcessExecutorNoWaitShortProcessCompletesOnce() {
         let completed = expectation(description: "short no-wait process starts")
         completed.assertForOverFulfill = true
-        let exitSettled = expectation(description: "short process's late events settle")
+        let exited = expectation(description: "short process exit is recorded")
         let executor = ProcessExecutor()
         var results: [ProcessExecutionResult] = []
 
@@ -590,11 +594,18 @@ final class BrowserLauncherTests: XCTestCase {
             results.append(result)
             XCTAssertEqual(results.count, 1, "No-wait must complete exactly once")
             if results.count == 1 { completed.fulfill() }
+            // A short-lived child can exit before the launch callback reaches the main actor.
+            guard case let .started(_, observation) = result else { return }
+            if observation.terminationRecord != nil {
+                exited.fulfill()
+            } else {
+                observation.subscribe { _ in exited.fulfill() }
+            }
         }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { exitSettled.fulfill() }
-        wait(for: [completed, exitSettled], timeout: 3)
+        wait(for: [completed, exited], timeout: 3)
         guard case let .started(pid, observation) = results.first else { return XCTFail("Expected child PID and observation") }
+        observation.unsubscribe()
         XCTAssertGreaterThan(pid, 0)
         XCTAssertEqual(results.count, 1)
         XCTAssertEqual(observation.terminationRecord, .init(reason: .exit, status: 0))
