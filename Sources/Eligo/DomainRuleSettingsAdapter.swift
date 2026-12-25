@@ -167,6 +167,7 @@ struct DomainRuleSettingsAdapter: View {
     let rules: [DomainRule]
     let scope: RoutingScope
     let destinationContext: RuleDestinationContext
+    let isDestinationAvailable: (OpenDestinationID) -> Bool
     private var appLanguageStore: AppLanguageStore { destinationContext.appLanguageStore }
     let onEffect: (DomainRuleSettingsSession.Effect) -> Void
     let onEditRoutingScope: () -> Void
@@ -182,8 +183,10 @@ struct DomainRuleSettingsAdapter: View {
                 for: session.state.pageFailure,
                 appLanguageStore: appLanguageStore
             ),
-            onAction: {
-                Self.send($0, to: session, onEffect: onEffect)
+            onAction: { action in
+                // An open menu can outlive the row's snapshot of enabled browsers.
+                if case let .setRuleDestination(_, id) = action, !isDestinationAvailable(id) { return }
+                Self.send(action, to: session, onEffect: onEffect)
             },
             onEditRoutingScope: onEditRoutingScope
         )

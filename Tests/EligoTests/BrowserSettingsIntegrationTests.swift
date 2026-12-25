@@ -471,10 +471,12 @@ final class BrowserSettingsIntegrationTests: XCTestCase {
         menu.delegate?.menuWillOpen?(menu)
 
         XCTAssertTrue(fixture.repository.setEnabled(false, for: withdrawn.browser.id).wasAccepted)
-        // The other row shows that the withdrawal reached the list; the open menu still offers it.
-        try await waitForSettingsUI { rowPopUp(showing: "\(withdrawn.browser.name) (unavailable)") != nil }
+        XCTAssertFalse(fixture.repository.enabledBrowsers.contains { $0.id == withdrawn.browser.id })
+        // Select the stale item before SwiftUI has a chance to refresh either row.
         menu.performActionForItem(at: try XCTUnwrap(menu.items.firstIndex { $0.title == withdrawn.browser.name }))
         menu.delegate?.menuDidClose?(menu)
+        XCTAssertEqual(fixture.routing.settings.rules.first?.destinationID, kept.id)
+        try await waitForSettingsUI { rowPopUp(showing: "\(withdrawn.browser.name) (unavailable)") != nil }
         try await waitForSettingsUI { popup.itemTitles == [kept.browser.name] }
         XCTAssertEqual(RoutingPreferencesStore(userDefaults: fixture.defaults).settings.rules.first?.destinationID, kept.id)
     }
@@ -1270,12 +1272,12 @@ final class BrowserSettingsIntegrationTests: XCTestCase {
         return elements
     }
 
-    private func waitForSettingsUI(_ condition: () -> Bool) async throws {
+    private func waitForSettingsUI(file: StaticString = #filePath, line: UInt = #line, _ condition: () -> Bool) async throws {
         let deadline = Date().addingTimeInterval(3)
         while !condition(), Date() < deadline {
             try await Task.sleep(for: .milliseconds(20))
         }
-        XCTAssertTrue(condition(), "Settings UI did not reach the expected state")
+        XCTAssertTrue(condition(), "Settings UI did not reach the expected state", file: file, line: line)
     }
 
     func testFeedbackRendersWithCurrentLanguageAndSurvivesReopeningSettings() throws {

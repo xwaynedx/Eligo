@@ -388,10 +388,7 @@ private struct RuleDestinationPopUp: NSViewRepresentable {
         @objc private func choose(_ item: NSMenuItem) {
             // A choice typed on the focused button has no menuDidClose to put the saved one back.
             defer { DispatchQueue.main.async { [weak self] in self?.showSelection() } }
-            // shortcut: an open menu keeps listing a destination withdrawn meanwhile (the Picker
-            // dropped it at once) and choosing it does nothing; rebuild the open menu if that matters.
-            guard let id = item.representedObject as? OpenDestinationID, id != parent.selection,
-                  parent.destinations.contains(where: { $0.id == id }) else { return }
+            guard let id = item.representedObject as? OpenDestinationID, id != parent.selection else { return }
             parent.onSelect(id)
         }
     }
