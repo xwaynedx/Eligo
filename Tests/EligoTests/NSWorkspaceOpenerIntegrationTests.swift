@@ -202,7 +202,9 @@ final class NSWorkspaceOpenerIntegrationTests: XCTestCase {
         do {
             try WorkspaceFixtureTools.run("/bin/sh", ["-c", "sleep 30 & wait"], timeout: 0.05)
             XCTFail("A hanging fixture tool must time out")
-        } catch WorkspaceFixtureError.toolTimedOut(let pid) {
+        } catch WorkspaceFixtureError.toolTimedOut(let pid, let command, let timeout) {
+            XCTAssertEqual(command, ["/bin/sh", "-c", "sleep 30 & wait"])
+            XCTAssertEqual(timeout, 0.05)
             XCTAssertGreaterThan(pid, 0)
             XCTAssertFalse(workspaceProcessExists(pid))
             XCTAssertFalse(workspaceProcessGroupExists(pid), "A timed-out compiler's child processes must also exit")
@@ -493,7 +495,7 @@ final class WorkspaceForwardingFixture {
 private enum WorkspaceFixtureError: Error {
     case operation(String)
     case commandFailed(Int32, String)
-    case toolTimedOut(pid_t)
+    case toolTimedOut(pid: pid_t, command: [String], timeout: TimeInterval)
 }
 
 private struct WorkspaceFixtureTools {
@@ -506,8 +508,8 @@ private struct WorkspaceFixtureTools {
             throw XCTSkip("NSWorkspace fixture requires xcrun; ordinary Swift tests remain available")
         }
         do {
-            let swiftc = try run("/usr/bin/xcrun", ["--find", "swiftc"], timeout: 5).trimmingCharacters(in: .whitespacesAndNewlines)
-            let codesign = try run("/usr/bin/xcrun", ["--find", "codesign"], timeout: 5).trimmingCharacters(in: .whitespacesAndNewlines)
+            let swiftc = try run("/usr/bin/xcrun", ["--find", "swiftc"]).trimmingCharacters(in: .whitespacesAndNewlines)
+            let codesign = try run("/usr/bin/xcrun", ["--find", "codesign"]).trimmingCharacters(in: .whitespacesAndNewlines)
             guard FileManager.default.isExecutableFile(atPath: swiftc), FileManager.default.isExecutableFile(atPath: codesign) else {
                 throw XCTSkip("NSWorkspace fixture compiler/signing tools unavailable; not desktop acceptance")
             }
@@ -559,7 +561,7 @@ private struct WorkspaceFixtureTools {
             let deadline = Date().addingTimeInterval(1)
             while workspaceProcessGroupExists(pid), Date() < deadline { Thread.sleep(forTimeInterval: 0.01) }
             guard !workspaceProcessGroupExists(pid) else { throw WorkspaceFixtureError.operation("Fixture tool child group did not exit") }
-            throw WorkspaceFixtureError.toolTimedOut(pid)
+            throw WorkspaceFixtureError.toolTimedOut(pid: pid, command: [executable] + arguments, timeout: timeout)
         }
         let text = String(decoding: try Data(contentsOf: outputURL), as: UTF8.self)
         guard process.terminationReason == .exit, process.terminationStatus == 0 else {

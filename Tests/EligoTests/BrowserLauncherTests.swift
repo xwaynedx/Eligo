@@ -495,15 +495,19 @@ final class BrowserLauncherTests: XCTestCase {
     }
 
     func testForwarderKeepsExitCodeSignalAndTimeoutDistinct() async throws {
-        for (command, expected) in [("exit 23", UnknownDeliveryReason.processExitedUnconfirmed(exitCode: 23)),
-                                    ("kill -TERM $$", .processTerminatedBySignal(signal: SIGTERM)),
-                                    ("exec /bin/sleep 1", .forwardProcessTimedOut)] {
+        // Use the normal launch budget for exit reporting. Only the sleeping child should race a short deadline.
+        let cases: [(command: String, timeout: TimeInterval, expected: UnknownDeliveryReason)] = [
+            ("exit 23", 4, .processExitedUnconfirmed(exitCode: 23)),
+            ("kill -TERM $$", 4, .processTerminatedBySignal(signal: SIGTERM)),
+            ("exec /bin/sleep 30", 0.3, .forwardProcessTimedOut)
+        ]
+        for (command, timeout, expected) in cases {
             let launcher = GeckoPrivateProcessLauncher(runningApplications: { _ in [.current] }, executableResolver: { _ in URL(fileURLWithPath: "/bin/sh") })
             let outcome = await withCheckedContinuation { continuation in
                 launcher.openPrivateWindow(at: URL(fileURLWithPath: "/tmp"), bundleIdentifier: "test.browser",
-                                           arguments: ["-c", command], timeout: 0.3) { continuation.resume(returning: $0) }
+                                           arguments: ["-c", command], timeout: timeout) { continuation.resume(returning: $0) }
             }
-            XCTAssertEqual(outcome, .deliveryUnknown(expected))
+            XCTAssertEqual(outcome, .deliveryUnknown(expected), "\(command) (timeout: \(timeout)s)")
         }
     }
 
