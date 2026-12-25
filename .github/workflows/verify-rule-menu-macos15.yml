@@ -1,0 +1,66 @@
+name: Rule menu stability on macOS 15
+
+on:
+  push:
+    branches: [verify-rule-menu-macos15-362c388]
+
+permissions:
+  contents: read
+
+jobs:
+  rule-menu:
+    runs-on: macos-15-intel
+    timeout-minutes: 15
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+    steps:
+      - name: Check out the exact review commit
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: 362c388a6de0e8d2d67f9cf601e979ea0c08065f
+          persist-credentials: false
+
+      - name: Build the tests once
+        run: |
+          git log -1 --format='%H %s'
+          sw_vers
+          xcodebuild -version
+          swift --version
+          swift build --build-tests
+
+      - name: Run the rule menu test in 30 separate processes
+        shell: python
+        run: |
+          import os
+          import re
+          import subprocess
+
+          method = "testRuleDestinationPopUpRefusesADestinationWithdrawnWhileItsMenuIsOpen"
+          selector = f"BrowserSettingsIntegrationTests/{method}$"
+          command = ["swift", "test", "--skip-build", "--filter", selector]
+          rounds = 30
+          passed = 0
+          list_timeouts = 0
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as report:
+              print(f"### 362c388 · macOS 15 · {method}\n", file=report)
+              print("| Run | Result | XCTest seconds | Failure lines |\n|---:|:---|---:|:---|", file=report)
+              for i in range(1, rounds + 1):
+                  print(f"::group::Run {i}/{rounds}", flush=True)
+                  run = subprocess.run(command, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+                  print(run.stdout, end="")
+                  print("::endgroup::")
+                  times = re.findall(rf"Test Case .*{method}.* passed \(([\d.]+) seconds\)", run.stdout)
+                  lines = re.findall(r"BrowserSettingsIntegrationTests\.swift:(\d+):.*error:", run.stdout)
+                  ok = run.returncode == 0 and len(times) == 1
+                  passed += ok
+                  list_timeouts += "479" in lines
+                  result = "PASS" if ok else f"FAIL (exit {run.returncode})"
+                  print(f"| {i} | {result} | {', '.join(times)} | {', '.join(lines)} |", file=report)
+                  if not ok:
+                      print(f"::error::Run {i} failed or did not execute the selected test exactly once. Lines: {lines}")
+
+              summary = f"{passed}/{rounds} passed. Line 479 timeouts: {list_timeouts}."
+              print(f"\n**{summary}**", file=report)
+              print(f"::notice::{summary}")
+              if passed != rounds:
+                  raise SystemExit(1)
