@@ -578,7 +578,7 @@ final class BrowserLauncherTests: XCTestCase {
     func testProcessExecutorNoWaitShortProcessCompletesOnce() {
         let completed = expectation(description: "short no-wait process starts")
         completed.assertForOverFulfill = true
-        let exitSettled = expectation(description: "short process's late events settle")
+        let exited = expectation(description: "short process exit is recorded")
         let executor = ProcessExecutor()
         var results: [ProcessExecutionResult] = []
 
@@ -594,11 +594,18 @@ final class BrowserLauncherTests: XCTestCase {
             results.append(result)
             XCTAssertEqual(results.count, 1, "No-wait must complete exactly once")
             if results.count == 1 { completed.fulfill() }
+            // A short-lived child can exit before the launch callback reaches the main actor.
+            guard case let .started(_, observation) = result else { return }
+            if observation.terminationRecord != nil {
+                exited.fulfill()
+            } else {
+                observation.subscribe { _ in exited.fulfill() }
+            }
         }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { exitSettled.fulfill() }
-        wait(for: [completed, exitSettled], timeout: 3)
+        wait(for: [completed, exited], timeout: 3)
         guard case let .started(pid, observation) = results.first else { return XCTFail("Expected child PID and observation") }
+        observation.unsubscribe()
         XCTAssertGreaterThan(pid, 0)
         XCTAssertEqual(results.count, 1)
         XCTAssertEqual(observation.terminationRecord, .init(reason: .exit, status: 0))

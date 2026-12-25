@@ -313,7 +313,7 @@ extension XCTestCase {
 
     func makeWorkspaceForwardingFixture(showsWindows: Bool = false) async throws -> WorkspaceForwardingFixture {
         try requireDesktopSession()
-        let tools = try WorkspaceFixtureTools.discover()
+        let tools = try WorkspaceFixtureTools.prepared.get()
         let fixture = try await WorkspaceForwardingFixture(tools: tools, showsWindows: showsWindows)
         addTeardownBlock { try await fixture.cleanup() }
         return fixture
@@ -359,9 +359,7 @@ final class WorkspaceForwardingFixture {
     fileprivate init(tools: WorkspaceFixtureTools, showsWindows: Bool) async throws {
         let identity = UUID().uuidString.lowercased()
         bundleIdentifier = "test.eligo.nsworkspace.\(identity)"
-        let parent = ProcessInfo.processInfo.environment["WORKSPACE_FIXTURE_DIRECTORY"]
-            .map { URL(fileURLWithPath: $0, isDirectory: true) } ?? FileManager.default.temporaryDirectory
-        root = parent.appendingPathComponent("EligoWorkspaceFixture-\(identity)", isDirectory: true)
+        root = WorkspaceFixtureTools.temporaryDirectory.appendingPathComponent("EligoWorkspaceFixture-\(identity)", isDirectory: true)
         appURL = root.appendingPathComponent("Workspace Forwarding Fixture.app", isDirectory: true)
         do {
             try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
@@ -382,11 +380,9 @@ final class WorkspaceForwardingFixture {
             let noHandlers = actual["CFBundleURLTypes"] == nil && actual["CFBundleDocumentTypes"] == nil
             guard noHandlers else { throw WorkspaceFixtureError.operation("Fixture must not declare URL or document handlers") }
             try FileManager.default.createDirectory(at: root.appendingPathComponent("records"), withIntermediateDirectories: true)
-            let source = try XCTUnwrap(Bundle.module.url(forResource: "NSWorkspaceFixture", withExtension: "swift", subdirectory: "Fixtures"))
-            try WorkspaceFixtureTools.run(tools.swiftc, [
-                "-parse-as-library", "-swift-version", "6", "-module-cache-path", root.appendingPathComponent("module-cache").path,
-                source.path, "-o", contents.appendingPathComponent("MacOS/TestExecutable").path
-            ])
+            let executable = contents.appendingPathComponent("MacOS/TestExecutable")
+            try tools.executable.write(to: executable)
+            try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: executable.path)
             try WorkspaceFixtureTools.run(tools.codesign, ["--force", "--sign", "-", appURL.path])
             try WorkspaceFixtureTools.run("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister", ["-f", appURL.path])
             guard try registrationPaths().contains(appURL.resolvingSymlinksInPath().path) else {
@@ -498,12 +494,33 @@ private enum WorkspaceFixtureError: Error {
     case toolTimedOut(pid: pid_t, command: [String], timeout: TimeInterval)
 }
 
+@MainActor
 private struct WorkspaceFixtureTools {
-    let swiftc: String
+    let executable: Data
     let codesign: String
 
-    @MainActor
-    static func discover() throws -> Self {
+    static let temporaryDirectory = ProcessInfo.processInfo.environment["WORKSPACE_FIXTURE_DIRECTORY"]
+        .map { URL(fileURLWithPath: $0, isDirectory: true) } ?? FileManager.default.temporaryDirectory
+
+    // Both test classes share one build result, including failures. Each app still signs its own copy.
+    static let prepared: Result<WorkspaceFixtureTools, Error> = Result {
+        let (swiftc, codesign) = try discover()
+        let source = try XCTUnwrap(Bundle.module.url(forResource: "NSWorkspaceFixture", withExtension: "swift", subdirectory: "Fixtures"))
+        let build = temporaryDirectory.appendingPathComponent("EligoWorkspaceBuild-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: build, withIntermediateDirectories: true)
+        defer {
+            do { try FileManager.default.removeItem(at: build) }
+            catch { XCTFail("Could not remove fixture build directory: \(error)") }
+        }
+        let executable = build.appendingPathComponent("TestExecutable")
+        try run(swiftc, [
+            "-parse-as-library", "-swift-version", "6", "-module-cache-path", build.appendingPathComponent("module-cache").path,
+            source.path, "-o", executable.path
+        ], timeout: 90)
+        return try WorkspaceFixtureTools(executable: Data(contentsOf: executable), codesign: codesign)
+    }
+
+    private static func discover() throws -> (swiftc: String, codesign: String) {
         guard FileManager.default.isExecutableFile(atPath: "/usr/bin/xcrun") else {
             throw XCTSkip("NSWorkspace fixture requires xcrun; ordinary Swift tests remain available")
         }
@@ -513,7 +530,7 @@ private struct WorkspaceFixtureTools {
             guard FileManager.default.isExecutableFile(atPath: swiftc), FileManager.default.isExecutableFile(atPath: codesign) else {
                 throw XCTSkip("NSWorkspace fixture compiler/signing tools unavailable; not desktop acceptance")
             }
-            return Self(swiftc: swiftc, codesign: codesign)
+            return (swiftc, codesign)
         } catch WorkspaceFixtureError.commandFailed(_, let output) {
             workspaceFixtureEvent("environment.toolsUnavailable", ["reason": output])
             throw XCTSkip("NSWorkspace fixture compiler/signing tools unavailable; not desktop acceptance")
@@ -522,9 +539,7 @@ private struct WorkspaceFixtureTools {
 
     @discardableResult
     static func run(_ executable: String, _ arguments: [String], timeout: TimeInterval = 30) throws -> String {
-        let parent = ProcessInfo.processInfo.environment["WORKSPACE_FIXTURE_DIRECTORY"]
-            .map { URL(fileURLWithPath: $0, isDirectory: true) } ?? FileManager.default.temporaryDirectory
-        let outputURL = parent.appendingPathComponent("EligoWorkspaceTool-\(UUID().uuidString).log")
+        let outputURL = temporaryDirectory.appendingPathComponent("EligoWorkspaceTool-\(UUID().uuidString).log")
         try Data().write(to: outputURL)
         defer {
             do { try FileManager.default.removeItem(at: outputURL) }
@@ -542,10 +557,21 @@ private struct WorkspaceFixtureTools {
         process.standardError = output
         let exited = DispatchSemaphore(value: 0)
         process.terminationHandler = { _ in exited.signal() }
+        let start = ProcessInfo.processInfo.systemUptime
         try process.run()
+        let spawned = ProcessInfo.processInfo.systemUptime
         let pid = process.processIdentifier
         let group = getpgid(pid)
-        if exited.wait(timeout: .now() + timeout) == .timedOut {
+        let timedOut = exited.wait(timeout: .now() + timeout) == .timedOut
+        let elapsed = ProcessInfo.processInfo.systemUptime - start
+        defer {
+            workspaceFixtureEvent("tool.finished", [
+                "command": [URL(fileURLWithPath: executable).lastPathComponent] + arguments.prefix(2),
+                "pid": pid, "spawnSeconds": spawned - start, "elapsedSeconds": elapsed,
+                "timeoutSeconds": timeout, "timedOut": timedOut
+            ])
+        }
+        if timedOut {
             // Foundation gives Process its own group; never signal the test host's group.
             if group == pid { kill(-pid, SIGTERM) }
             else if process.isRunning { process.terminate() }
