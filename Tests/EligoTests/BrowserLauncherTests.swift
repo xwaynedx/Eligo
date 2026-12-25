@@ -132,14 +132,32 @@ final class BrowserLauncherTests: XCTestCase {
         }
     }
 
-    func testPrivateArgumentsRejectNonWebURLsBeforeAnyAdapterRuns() {
+    func testPrivateArgumentsPreserveLocalHTMLFileURL() {
+        let file = URL(fileURLWithPath: "/tmp/--原型 #1 100%.HTML")
+        let workspace = RecordingWorkspace(results: [true])
+        let gecko = RecordingGeckoPrivateLauncher(results: [true, true])
+        let launcher = BrowserLauncher(workspace: workspace, geckoPrivateLauncher: gecko)
+        for id in ["com.google.Chrome", "org.mozilla.firefox", "app.zen-browser.zen"] {
+            let browser = makeBrowser(name: "Browser", bundleIdentifier: id)
+            var result: LaunchOutcome?
+            launcher.open(file, in: OpenDestination(browser: browser, mode: .privateBrowsing)) { result = $0 }
+            guard case .accepted = result else { return XCTFail("Expected request acceptance for \(id)") }
+        }
+        XCTAssertTrue(workspace.urlRequests.isEmpty)
+        XCTAssertEqual(workspace.applicationRequests.map { $0.1 }, [["--incognito", "--", file.absoluteString]])
+        XCTAssertEqual(gecko.requests.map { $0.2 }, [["-private-window", file.absoluteString], ["--private-window", file.absoluteString]])
+    }
+
+    func testPrivateArgumentsRejectUnsupportedURLsBeforeAnyAdapterRuns() {
         for id in ["com.google.Chrome", "org.mozilla.firefox"] {
             let workspace = RecordingWorkspace(results: [true])
             let gecko = RecordingGeckoPrivateLauncher(results: [true])
             let launcher = BrowserLauncher(workspace: workspace, geckoPrivateLauncher: gecko)
-            for string in ["--switch", "file:///tmp/a.html", "mailto:user@example.com"] {
+            for string in ["--switch", "file:///tmp/a.html.txt", "file://server/share/a.html", "file:relative.html", "mailto:user@example.com"] {
                 let destination = OpenDestination(browser: makeBrowser(name: "Browser", bundleIdentifier: id), mode: .privateBrowsing)
-                launcher.open(URL(string: string)!, in: destination) { XCTAssertEqual($0, .failedBeforeDelivery(.invalidURLFormat)) }
+                var result: LaunchOutcome?
+                launcher.open(URL(string: string)!, in: destination) { result = $0 }
+                XCTAssertEqual(result, .failedBeforeDelivery(.invalidURLFormat), string)
             }
             XCTAssertTrue(workspace.applicationRequests.isEmpty)
             XCTAssertTrue(workspace.urlRequests.isEmpty)

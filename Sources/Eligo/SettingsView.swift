@@ -162,6 +162,7 @@ struct SettingsView: View, AppLocalizing {
                             destinations: availableDestinations, browserNames: ruleBrowserNames,
                             appLanguageStore: appLanguageStore
                         ),
+                        isDestinationAvailable: { id in availableDestinations.contains { $0.id == id } },
                         onEffect: { effect in
                             if effect == .revealRules {
                                 sectionSelection.section = .rules
@@ -169,6 +170,7 @@ struct SettingsView: View, AppLocalizing {
                         },
                         onEditRoutingScope: presentScopeEditor
                     )
+                    .environmentObject(sectionSelection)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)

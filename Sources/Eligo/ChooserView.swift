@@ -18,7 +18,9 @@ final class ChooserView: NSVisualEffectView {
     var onSelect: ((OpenDestination) -> Void)? {
         didSet { updateRowAvailability() }
     }
-    var onCancel: (() -> Void)?
+    var onCancel: (() -> Void)? {
+        didSet { cancelButton.isEnabled = onCancel != nil }
+    }
     var onRescan: (() -> Void)?
     var onCreateRule: ((String, OpenDestination) -> Void)? {
         didSet { updateRuleActions() }
@@ -37,6 +39,8 @@ final class ChooserView: NSVisualEffectView {
     private var mayHaveBeenOpenedWarningHeight: NSLayoutConstraint?
     private var rescanButton: ChooserActionButton?
     private let ruleButton = ChooserActionButton()
+    private let cancelButton = ChooserActionButton()
+    private static let footerHeight: CGFloat = 34
     private let rowsScrollView = NSScrollView()
     private let rowsDocumentView = ChooserRowsView()
     private let rowsHeight: CGFloat
@@ -71,11 +75,9 @@ final class ChooserView: NSVisualEffectView {
         let addedSourceHeight: CGFloat = link.source == nil ? 0 : Self.sourceAreaHeight
         let addedWarningHeight: CGFloat = self.showsMayHaveBeenOpenedWarning
             ? Self.mayHaveBeenOpenedAreaHeight(width: width - 30, language: language) : 0
-        let addedRuleHeight: CGFloat = ruleHost == nil ? 0 : 34
-        let height = CGFloat(48) + addedSourceHeight + addedWarningHeight + rowsHeight + 10 + addedRuleHeight
         self.preferredSize = NSSize(
             width: width,
-            height: max(112 + addedSourceHeight + addedWarningHeight + addedRuleHeight, height)
+            height: max(112, 48 + rowsHeight + 10) + addedSourceHeight + addedWarningHeight + Self.footerHeight
         )
 
         super.init(frame: NSRect(origin: .zero, size: preferredSize))
@@ -92,6 +94,7 @@ final class ChooserView: NSVisualEffectView {
     }
 
     override var canBecomeKeyView: Bool { !isHiddenOrHasHiddenAncestor }
+    override var needsPanelToBecomeKey: Bool { true }
 
     override func setFrameSize(_ newSize: NSSize) {
         if newSize != frame.size {
@@ -224,6 +227,34 @@ final class ChooserView: NSVisualEffectView {
 
     @objc private func createRule() { createRuleForSelection() }
 
+    @objc private func cancelSelection() { perform(.cancel) }
+
+    private func addFooterButton(_ button: ChooserActionButton, title: String, shortcut: String, action: Selector) {
+        let label = AppLanguageStore.localizedText(title, for: language)
+        let font = NSFont.systemFont(ofSize: 11)
+        let text = NSMutableAttributedString(
+            string: label, attributes: [.font: font, .foregroundColor: NSColor.secondaryLabelColor]
+        )
+        text.append(NSAttributedString(
+            string: "  " + shortcut, attributes: [.font: font, .foregroundColor: NSColor.tertiaryLabelColor]
+        ))
+        button.isBordered = false
+        button.bezelStyle = .inline
+        button.font = font
+        button.attributedTitle = text
+        button.lineBreakMode = .byTruncatingMiddle
+        button.setAccessibilityLabel(label)
+        button.target = self
+        button.action = action
+        button.onKeyDown = { [weak self] event in self?.handleKeyDown(event) ?? false }
+        button.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(button)
+        NSLayoutConstraint.activate([
+            button.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -9),
+            button.heightAnchor.constraint(equalToConstant: 22)
+        ])
+    }
+
     private func setupView(rowHeight: CGFloat, pasteboard: any LinkCopyPasteboard) {
         material = .popover
         blendingMode = .behindWindow
@@ -305,7 +336,23 @@ final class ChooserView: NSVisualEffectView {
             rowsScrollView.topAnchor.constraint(equalTo: previousBottom, constant: 8),
             rowsScrollView.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 6),
             rowsScrollView.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -6),
-            rowsScrollView.bottomAnchor.constraint(equalTo: bottomAnchor, constant: ruleHost == nil ? -10 : -44)
+            rowsScrollView.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -10 - Self.footerHeight)
+        ])
+
+        let separator = NSBox()
+        separator.boxType = .separator
+        separator.translatesAutoresizingMaskIntoConstraints = false
+        addSubview(separator)
+        addFooterButton(cancelButton, title: "Cancel", shortcut: "Esc", action: #selector(cancelSelection))
+        cancelButton.isEnabled = onCancel != nil
+        cancelButton.setAccessibilityIdentifier("chooser.cancel")
+        cancelButton.setAccessibilityHelp(AppLanguageStore.localizedText("Escape: discard this link", for: language))
+        cancelButton.setContentCompressionResistancePriority(.required, for: .horizontal)
+        NSLayoutConstraint.activate([
+            separator.topAnchor.constraint(equalTo: rowsScrollView.bottomAnchor, constant: 6),
+            separator.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 15),
+            separator.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -15),
+            cancelButton.trailingAnchor.constraint(equalTo: separator.trailingAnchor)
         ])
 
         if selection.rows.isEmpty {
@@ -328,39 +375,12 @@ final class ChooserView: NSVisualEffectView {
                 empty.topAnchor.constraint(equalTo: previousBottom, constant: 10)
             ])
         } else if ruleHost != nil {
-            ruleButton.title = AppLanguageStore.localizedText("Create rule for this site…", for: language)
-            ruleButton.font = .systemFont(ofSize: 11)
-            ruleButton.isBordered = false
-            ruleButton.bezelStyle = .inline
-            ruleButton.alignment = .left
-            ruleButton.contentTintColor = .secondaryLabelColor
-            ruleButton.target = self
-            ruleButton.action = #selector(createRule)
+            addFooterButton(ruleButton, title: "Create rule for this site…", shortcut: "⌘↩", action: #selector(createRule))
             ruleButton.setAccessibilityIdentifier("chooser.createRule")
             ruleButton.setAccessibilityHelp(AppLanguageStore.localizedText("Command-Return: create a rule and open this link", for: language))
-            ruleButton.onKeyDown = { [weak self] event in self?.handleKeyDown(event) ?? false }
-            ruleButton.translatesAutoresizingMaskIntoConstraints = false
-            let shortcut = NSTextField(labelWithString: "⌘↩")
-            shortcut.font = .systemFont(ofSize: 11)
-            shortcut.textColor = .tertiaryLabelColor
-            shortcut.translatesAutoresizingMaskIntoConstraints = false
-            shortcut.setAccessibilityElement(false)
-            let separator = NSBox()
-            separator.boxType = .separator
-            separator.translatesAutoresizingMaskIntoConstraints = false
-            addSubview(separator)
-            addSubview(ruleButton)
-            addSubview(shortcut)
             NSLayoutConstraint.activate([
-                separator.topAnchor.constraint(equalTo: rowsScrollView.bottomAnchor, constant: 6),
-                separator.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 15),
-                separator.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -15),
-                ruleButton.leadingAnchor.constraint(equalTo: leadingAnchor, constant: 15),
-                ruleButton.bottomAnchor.constraint(equalTo: bottomAnchor, constant: -9),
-                ruleButton.heightAnchor.constraint(equalToConstant: 22),
-                ruleButton.trailingAnchor.constraint(equalTo: shortcut.leadingAnchor, constant: -8),
-                shortcut.trailingAnchor.constraint(equalTo: trailingAnchor, constant: -15),
-                shortcut.centerYAnchor.constraint(equalTo: ruleButton.centerYAnchor)
+                ruleButton.leadingAnchor.constraint(equalTo: separator.leadingAnchor),
+                ruleButton.trailingAnchor.constraint(lessThanOrEqualTo: cancelButton.leadingAnchor, constant: -10)
             ])
         }
 
@@ -439,8 +459,7 @@ final class ChooserView: NSVisualEffectView {
         }
         let focusableViews: [NSView] = [self]
             + [titleView?.copyButton, titleView?.expandButton].compactMap { $0 }
-            + rowActions + [rescanButton, ruleButton.superview == nil ? nil : ruleButton].compactMap { $0 }
-        guard focusableViews.count > 1 else { return }
+            + rowActions + [rescanButton, ruleButton.superview == nil ? nil : ruleButton, cancelButton].compactMap { $0 }
         for (index, view) in focusableViews.enumerated() {
             view.nextKeyView = focusableViews[(index + 1) % focusableViews.count]
         }

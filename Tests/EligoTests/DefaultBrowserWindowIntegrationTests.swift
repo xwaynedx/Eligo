@@ -27,7 +27,7 @@ final class DefaultBrowserWindowIntegrationTests: XCTestCase {
         for testCase in cases {
             let fixture = try DefaultBrowserWindowFixture(systemPreferredLanguages: testCase.languages)
             defer { fixture.cleanup() }
-            fixture.welcome.show()
+            fixture.welcome.show(userInitiated: false)
             let settings = try fixture.settingsView()
             let welcome = try fixture.welcomeView()
             XCTAssertTrue(settings.appLanguageStore === welcome.appLanguageStore)
@@ -435,10 +435,12 @@ private final class DefaultBrowserWindowFixture {
     let scopeDestination: ScopeDestinationFixture
     let language: AppLanguageStore
     let login = DefaultBrowserTestLoginService()
+    let presentation = ApplicationPresentationController()
     let settings: SettingsWindowController
     var navigation: [String] = []
     lazy var welcome = WelcomeWindowController(
         appLanguageStore: language, browserRepository: repository, defaultBrowserController: controller,
+        applicationPresentationController: presentation,
         onOpenSettings: { [weak self] in self?.navigation.append("settings") },
         onAddFirstRule: { [weak self] in self?.navigation.append("rules") }
     )
@@ -453,7 +455,7 @@ private final class DefaultBrowserWindowFixture {
         settings = SettingsWindowController(
             browserRepository: repository, routingPreferencesStore: RoutingPreferencesStore(userDefaults: defaults),
             appLanguageStore: language, launchAtLoginController: LaunchAtLoginController(service: login),
-            defaultBrowserController: controller, applicationPresentationController: ApplicationPresentationController(),
+            defaultBrowserController: controller, applicationPresentationController: presentation,
             updateChecker: makeTestUpdateChecker(userDefaults: defaults)
         )
     }

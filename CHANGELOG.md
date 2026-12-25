@@ -10,18 +10,25 @@ Eligo 0.3.0 is the first version to include a prebuilt Mac app alongside the sou
 
 - Added Prebuilt App Download through GitHub Releases as a universal application ZIP. The app inside the ZIP is ad-hoc signed and requires manual approval in macOS when opened after download.
 - Added Update Check: a manual **Check for Updates…** menu item and an optional **Automatically Check for Updates** setting in General. Eligo only checks and prompts; it does not download or install updates.
+- Open local HTML files (`.html`, `.htm`, and `.xhtml`) in Private mode on supported browsers. The Browser Chooser still opens with Normal mode selected.
 
 ### Changes
 
-- Clicking outside the Browser Chooser or a recovery panel now defers the link instead of discarding it. Deferred links are kept in session memory, listed individually in the status menu, recalled only when no routing request is active, and always require an explicit destination decision; when a link with uncertain prior delivery is recalled, the chooser warns that it may already have been opened. Deferred links are cleared when Eligo quits.
+- Click outside the Browser Chooser or recovery panel to defer a link. Click **Cancel** or press Esc to discard it. If the URL preview is open, Esc closes the preview first.
+- The status menu shows the 10 most recent deferred links and keeps older ones in a submenu. **Clear All Deferred Links…** keeps any links deferred while you confirm. Quitting Eligo clears all deferred links.
+- Once the current request finishes, recall a deferred link to choose its destination, even if a rule matches. If delivery was uncertain, the chooser warns that the link may already have opened.
 - Separate launch delivery from activation: accepted launches stop waiting after 2.5 seconds warm or 5 seconds cold, without resending the link. Failed or uncertain delivery keeps the link in a recovery panel with keyboard navigation, explicit retry, and Copy Link and Open Settings.
-- The status menu shows queued links, returns to the current chooser, recovery panel or rule draft, and allows stopping an activation wait. Passive focus loss preserves pending links and drafts.
+- When you create a rule from the chooser, Eligo notifies you if another link joins the queue. Switching apps keeps your draft and pending link. Use the status menu to see the queue count, return to the chooser, recovery panel or draft, or stop waiting for browser activation.
 - Reduced stuttering when scrolling through long lists of Domain Rules. Eligo now builds each destination menu when you open it or focus it with the keyboard.
 
 ### Fixes
 
 - Fixed an issue where the first link could be lost if Eligo was not already running.
 - Fixed a bug that could prevent you from turning on **Launch at Login** for the first time in General settings.
+- The chooser, recovery panel, URL preview and confirmation for clearing deferred links now appear over full-screen apps without switching desktops.
+- Improved window ordering and keyboard focus when opening or canceling links so that Settings stays behind the source app and typing during handoff doesn't change a rule draft.
+- Fixed an issue on macOS 15 where Eligo could miss HTML files with relative file URLs.
+- Changing a rule's destination in the list now keeps the original destination if the selected browser became unavailable while the menu was open.
 
 ### Support scope
 

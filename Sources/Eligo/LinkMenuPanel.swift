@@ -1,0 +1,98 @@
+import AppKit
+
+/// Menu feedback and confirmation share the chooser's full-screen behavior.
+/// Only the confirmation has controls and can take the keyboard.
+final class LinkMenuPanel: LinkPanel {
+    enum Purpose {
+        case queued
+        case clearDeferredLinks(count: Int, reply: (Bool) -> Void)
+    }
+
+    let heading: NSTextField
+    let detail: NSTextField
+    let buttons: [NSButton]
+    private var completion: ((Bool) -> Void)?
+
+    override var canBecomeKey: Bool { !buttons.isEmpty }
+
+    init(language: AppLanguageStore, purpose: Purpose) {
+        switch purpose {
+        case let .clearDeferredLinks(count, reply):
+            completion = reply
+            heading = NSTextField(labelWithString: count == 1 ? language.text("Clear 1 deferred link?")
+                : language.format("Clear %ld deferred links?", count))
+            detail = NSTextField(wrappingLabelWithString: language.text("This can’t be undone. The current link and queued links will be kept."))
+            let cancel = NSButton(title: language.text("Cancel"), target: nil, action: #selector(cancelClear))
+            cancel.keyEquivalent = "\u{1b}"
+            let clear = NSButton(title: language.text("Clear"), target: nil, action: #selector(confirmClear))
+            clear.hasDestructiveAction = true
+            buttons = [cancel, clear]
+        case .queued:
+            heading = NSTextField(labelWithString: language.text("Link queued"))
+            detail = NSTextField(wrappingLabelWithString: language.text("To continue editing your rule, choose “Return to Pending Link” from the Eligo menu."))
+            buttons = []
+        }
+
+        super.init(contentRect: .zero)
+        ignoresMouseEvents = buttons.isEmpty
+        title = heading.stringValue
+        heading.font = .systemFont(ofSize: 14, weight: .semibold)
+        detail.font = .systemFont(ofSize: 13)
+        detail.textColor = .secondaryLabelColor
+        detail.preferredMaxLayoutWidth = 300
+        detail.widthAnchor.constraint(equalToConstant: 300).isActive = true
+
+        let stack = NSStackView(views: [heading, detail])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.edgeInsets = NSEdgeInsets(top: 16, left: 18, bottom: 16, right: 18)
+        stack.spacing = 6
+        if !buttons.isEmpty {
+            for button in buttons {
+                button.target = self
+                button.bezelStyle = .rounded
+                button.widthAnchor.constraint(greaterThanOrEqualToConstant: 84).isActive = true
+            }
+            let row = NSStackView(views: buttons)
+            stack.setCustomSpacing(14, after: detail)
+            stack.addArrangedSubview(row)
+            row.trailingAnchor.constraint(equalTo: detail.trailingAnchor).isActive = true
+            initialFirstResponder = buttons.first
+        }
+
+        let size = stack.fittingSize
+        let background = NSVisualEffectView(frame: NSRect(origin: .zero, size: size))
+        background.material = .popover
+        background.state = .active
+        background.wantsLayer = true
+        background.layer?.cornerRadius = 14
+        background.layer?.masksToBounds = true
+        stack.frame = background.bounds
+        background.addSubview(stack)
+        contentView = background
+        setContentSize(size)
+        if let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main {
+            let frame = screen.visibleFrame
+            let y = buttons.isEmpty ? frame.maxY - size.height - 24 : frame.midY - size.height / 2
+            setFrameOrigin(NSPoint(x: frame.midX - size.width / 2, y: y))
+        }
+    }
+
+    override func sendEvent(_ event: NSEvent) {
+        if event.type == .keyDown && event.keyCode == ChooserKeyTranslator.escape {
+            cancelClear()
+            return
+        }
+        super.sendEvent(event)
+    }
+
+    @objc private func cancelClear() { finish(false) }
+    @objc private func confirmClear() { finish(true) }
+
+    private func finish(_ confirmed: Bool) {
+        guard let completion else { return }
+        self.completion = nil
+        LinkWindowOrder.orderOutPreservingSheetOrder(self)
+        completion(confirmed)
+    }
+}

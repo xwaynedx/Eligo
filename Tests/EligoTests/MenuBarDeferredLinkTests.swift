@@ -4,14 +4,23 @@ import XCTest
 
 @MainActor
 final class MenuBarDeferredLinkTests: XCTestCase {
-    private func makeController(router: URLRouter, language: AppLanguageStore? = nil) -> MenuBarController {
-        MenuBarController(
+    private func makeController(
+        router: URLRouter, language: AppLanguageStore? = nil,
+        statusItem: NSStatusItem = NSStatusItem(),
+        presentClearConfirmation: @escaping (LinkMenuPanel) -> Void = { _ in
+            XCTFail("Unexpected confirmation")
+        }
+    ) -> MenuBarController {
+        // NSMenu dispatches actions through NSApp even in an isolated XCTest run.
+        _ = NSApplication.shared
+        return MenuBarController(
             onOpenSettings: {}, onRescanBrowsers: {}, onHelpSetDefaultBrowser: {},
             onOpenAbout: {}, onShowWelcomeGuide: {},
             routingPreferencesStore: makeIsolatedRoutingPreferencesStore(),
             appLanguageStore: language ?? makeEnglishAppLanguageStore(),
             updateChecker: makeThrowawayTestUpdateChecker(),
-            router: router, activator: ImmediateTestActivator(), onQuit: {}
+            router: router, activator: ImmediateTestActivator(), statusItem: statusItem,
+            presentClearConfirmation: presentClearConfirmation, onQuit: {}
         )
     }
 
@@ -43,6 +52,163 @@ final class MenuBarDeferredLinkTests: XCTestCase {
         XCTAssertFalse(boundary.isEnabled)
         XCTAssertNil(boundary.action)
         XCTAssertNotNil(menu.item(withTitle: "2 links waiting"))
+    }
+
+    func testEarlierLinksKeepOrderAndRecallIdentityAcrossTheTenRowBoundary() throws {
+        let router = URLRouter()
+        var requests: [RoutingRequest] = []
+        router.setHandler { requests.append($0) }
+        let first = router.deferLink(IncomingLink(url: URL(string: "https://example.com/first")!))
+        let duplicate = router.deferLink(first.link)
+        for index in 2..<10 {
+            router.deferLink(IncomingLink(url: URL(fileURLWithPath: "/tmp/\(index).html")))
+        }
+        let statusItem = NSStatusItem()
+        let controller = makeController(router: router, statusItem: statusItem)
+        let menu = try XCTUnwrap(statusItem.menu)
+        XCTAssertTrue(menu === controller.menu)
+        XCTAssertEqual(deferredItems(in: menu).count, 10)
+        XCTAssertFalse(menu.items.contains { $0.hasSubmenu })
+
+        router.deferLink(IncomingLink(url: URL(fileURLWithPath: "/tmp/10.html")))
+        XCTAssertEqual(menu.item(withTitle: "1 Earlier Link")?.submenu?.numberOfItems, 1)
+        router.deferLink(IncomingLink(url: URL(string: "https://example.com/latest")!))
+        let older = try XCTUnwrap(menu.item(withTitle: "2 Earlier Links")?.submenu)
+        let rows = deferredItems(in: menu)
+        let earlierRows = deferredItems(in: older)
+        XCTAssertEqual(rows.count, 10)
+        XCTAssertEqual(rows.first?.title, "example.com/latest — Unknown source")
+        XCTAssertEqual(earlierRows.map(\.title), Array(repeating: "example.com/first — Unknown source", count: 2))
+        XCTAssertEqual((rows + earlierRows).compactMap { $0.representedObject as? DeferredID }, router.deferredLinkStore.items.map(\.id))
+        XCTAssertEqual(earlierRows.first?.toolTip, first.link.url.absoluteString)
+        XCTAssertNotNil(menu.item(withTitle: "12 links waiting"))
+
+        older.performActionForItem(at: 0)
+        let request = try XCTUnwrap(requests.first)
+        XCTAssertTrue(request.explicitDecisionRequired)
+        XCTAssertEqual(request.link, duplicate.link)
+        XCTAssertFalse(router.deferredLinkStore.contains(duplicate.id))
+        XCTAssertTrue(router.deferredLinkStore.contains(first.id))
+        let remaining = try XCTUnwrap(menu.item(withTitle: "1 Earlier Link")?.submenu)
+        remaining.update()
+        XCTAssertFalse(try XCTUnwrap(remaining.items.first).isEnabled)
+        request.finish()
+        XCTAssertTrue(try XCTUnwrap(menu.item(withTitle: "1 Earlier Link")?.submenu?.items.first).isEnabled)
+    }
+
+    func testQueuedLinkNoticeIsVisibleAcrossSpacesWithoutAcceptingInput() {
+        _ = NSApplication.shared
+        let language = makeEnglishAppLanguageStore()
+        let notice = LinkMenuPanel(language: language, purpose: .queued)
+        XCTAssertFalse(notice.canBecomeKey)
+        XCTAssertTrue(notice.ignoresMouseEvents)
+        XCTAssertTrue(notice.styleMask.contains(.nonactivatingPanel))
+        XCTAssertTrue(notice.collectionBehavior.contains([.canJoinAllSpaces, .fullScreenAuxiliary]))
+        XCTAssertFalse(notice.hidesOnDeactivate)
+        XCTAssertEqual(notice.title, "Link queued")
+        XCTAssertTrue(notice.detail.stringValue.contains("Return to Pending Link"))
+        language.select(.simplifiedChinese)
+        let localized = LinkMenuPanel(language: language, purpose: .queued)
+        XCTAssertEqual(localized.title, "新链接已排队")
+        XCTAssertTrue(localized.detail.stringValue.contains("返回当前待处理链接"))
+    }
+
+    func testClearPanelCancelsOnEscapeAndIgnoresFurtherClicks() {
+        _ = NSApplication.shared
+        var decisions: [Bool] = []
+        let panel = LinkMenuPanel(language: makeEnglishAppLanguageStore(), purpose: .clearDeferredLinks(count: 2) {
+            decisions.append($0)
+        })
+        panel.contentView?.layoutSubtreeIfNeeded()
+        for button in panel.buttons {
+            XCTAssertGreaterThan(button.frame.width, 0)
+            XCTAssertTrue(panel.contentView!.bounds.contains(button.convert(button.bounds, to: panel.contentView)))
+        }
+        let escape = chooserKeyEvent(keyCode: 53, characters: "\u{1b}", windowNumber: panel.windowNumber)
+        panel.sendEvent(escape)
+        XCTAssertEqual(decisions, [false])
+        panel.buttons[1].performClick(nil)
+        XCTAssertEqual(decisions, [false])
+    }
+
+    func testClearRequiresConfirmationAndOnlyRemovesTheDisplayedDeferredLinks() throws {
+        let router = URLRouter()
+        let repeated = IncomingLink(url: URL(string: "https://example.com/deferred")!)
+        for _ in 0..<12 { router.deferLink(repeated) }
+        let original = router.deferredLinkStore.items
+        var requests: [RoutingRequest] = []
+        router.setHandler { requests.append($0) }
+        router.route(IncomingLink(url: URL(string: "https://example.com/editing")!))
+        let active = try XCTUnwrap(requests.first)
+        active.enter(.awaitingUser(UserInteractionContext(.ruleEditor, isInFront: { false }, bringToFront: {})))
+        let queued = IncomingLink(url: URL(string: "https://example.com/queued")!)
+        router.route(queued)
+
+        var prompts: [LinkMenuPanel] = []
+        let controller = makeController(router: router) { prompts.append($0) }
+        let menu = controller.menu
+        let clearTitle = "Clear All Deferred Links…"
+        XCTAssertNotNil(menu.item(withTitle: "14 links waiting"))
+        let clear = try XCTUnwrap(menu.item(withTitle: clearTitle))
+        XCTAssertTrue(clear.isEnabled)
+        menu.performActionForItem(at: menu.index(of: clear))
+        XCTAssertEqual(prompts.count, 1)
+        let panel = try XCTUnwrap(prompts.first)
+        XCTAssertEqual(panel.heading.stringValue, "Clear 12 deferred links?")
+        XCTAssertEqual(panel.buttons.map(\.title), ["Cancel", "Clear"])
+        XCTAssertEqual(panel.buttons.first?.keyEquivalent, "\u{1b}")
+        XCTAssertTrue(panel.canBecomeKey)
+        XCTAssertTrue(panel.styleMask.contains(.nonactivatingPanel))
+        XCTAssertTrue(panel.collectionBehavior.contains([.canJoinAllSpaces, .fullScreenAuxiliary]))
+        XCTAssertTrue(panel.buttons.last?.hasDestructiveAction == true)
+        XCTAssertEqual(panel.buttons.last?.keyEquivalent, "")
+        XCTAssertTrue(controller.isMenuInteraction(in: panel, at: .zero))
+        XCTAssertFalse(controller.isMenuInteraction(in: nil, at: .zero))
+        panel.buttons[0].performClick(nil)
+        XCTAssertFalse(controller.isMenuInteraction(in: panel, at: .zero))
+        XCTAssertEqual(router.deferredLinkStore.items, original)
+
+        menu.performActionForItem(at: menu.index(of: clear))
+        XCTAssertEqual(prompts.count, 2)
+        let second = try XCTUnwrap(prompts.last)
+        XCTAssertFalse(panel === second)
+        let newLink = router.deferLink(repeated)
+        panel.buttons[1].performClick(nil)
+        XCTAssertEqual(router.deferredLinkStore.items.count, 13, "A cancelled prompt cannot clear a newer snapshot")
+        second.buttons[1].performClick(nil)
+        XCTAssertEqual(router.deferredLinkStore.items, [newLink])
+        XCTAssertNil(menu.item(withTitle: "2 Earlier Links"))
+        XCTAssertNotNil(menu.item(withTitle: "3 links waiting"))
+        XCTAssertNotNil(menu.item(withTitle: "Return to Pending Link"))
+        XCTAssertEqual(router.activeRequestID, active.id)
+        XCTAssertEqual(router.pendingCount, 1)
+        NSApp.sendAction(try XCTUnwrap(clear.action), to: clear.target, from: clear)
+        XCTAssertEqual(prompts.count, 2, "A detached menu item cannot clear newer links")
+        active.finish()
+        XCTAssertEqual(requests.last?.link, queued)
+        requests.last?.finish()
+    }
+
+    func testClearLastDeferredLinkRemovesMenuSectionAndLocalizesConfirmation() throws {
+        let (defaults, cleanup) = makeIsolatedUserDefaults()
+        defer { cleanup() }
+        let language = AppLanguageStore(userDefaults: defaults, systemPreferredLanguages: ["en-US"])
+        let router = URLRouter()
+        let controller = makeController(router: router, language: language) { panel in
+            XCTAssertEqual(panel.heading.stringValue, "清除这 1 条已挂起链接？")
+            XCTAssertEqual(panel.buttons.map(\.title), ["取消", "清除"])
+            panel.buttons[1].performClick(nil)
+        }
+        let menu = controller.menu
+        XCTAssertNil(menu.item(withTitle: "Clear All Deferred Links…"))
+        router.deferLink(IncomingLink(url: URL(fileURLWithPath: "/tmp/report.html")))
+        language.select(.simplifiedChinese)
+        let clear = try XCTUnwrap(menu.item(withTitle: "清除全部已挂起链接…"))
+        menu.performActionForItem(at: menu.index(of: clear))
+        XCTAssertTrue(router.deferredLinkStore.items.isEmpty)
+        XCTAssertNil(menu.item(withTitle: clear.title))
+        XCTAssertNil(menu.item(withTitle: "退出 Eligo 后会清空待处理链接。"))
+        XCTAssertTrue(deferredItems(in: menu).isEmpty)
     }
 
     func testRepeatedHostRowsIncludeEnoughPathToDistinguishThem() {
@@ -193,7 +359,7 @@ final class MenuBarDeferredLinkTests: XCTestCase {
 
     func testDeferredFeedbackUsesTheTransientPopoverOnceWithoutTheURL() async throws {
         let router = URLRouter()
-        let controller = makeController(router: router)
+        let controller = makeController(router: router, statusItem: NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength))
 
         controller.showDeferredLinkFeedback()
         XCTAssertNil(controller.confirmationPopoverForTesting, "The click event finishes before feedback is posted")

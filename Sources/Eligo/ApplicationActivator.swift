@@ -99,6 +99,8 @@ final class WorkspaceActivationSystem: ApplicationActivationSystem {
 
 @MainActor
 final class NSRunningApplicationActivator: ApplicationActivating {
+    static let defaultWarmCeiling: TimeInterval = 2.5
+
     private let system: any ApplicationActivationSystem
     private let now: @MainActor () -> TimeInterval
     private let schedule: RoutingSchedule
@@ -110,7 +112,8 @@ final class NSRunningApplicationActivator: ApplicationActivating {
     init(system: any ApplicationActivationSystem = WorkspaceActivationSystem(),
          now: @escaping @MainActor () -> TimeInterval = { ProcessInfo.processInfo.systemUptime },
          schedule: @escaping RoutingSchedule = scheduleRoutingDeadline,
-         retryWindow: TimeInterval = 2, warmCeiling: TimeInterval = 2.5, coldCeiling: TimeInterval = 5) {
+         retryWindow: TimeInterval = 2, warmCeiling: TimeInterval = NSRunningApplicationActivator.defaultWarmCeiling,
+         coldCeiling: TimeInterval = 5) {
         self.system = system
         self.now = now
         self.schedule = schedule

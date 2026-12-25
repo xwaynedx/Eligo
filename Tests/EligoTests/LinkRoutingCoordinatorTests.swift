@@ -1204,6 +1204,7 @@ private final class RecordingBrowserChooser: BrowserChoosing {
 
     func presentRecovery(
         link: IncomingLink, message: String, actions: [ChooserRecoveryAction], copyAndOpenSettings: ChooserRecoveryAction,
+        preservingFocusOf browser: Browser?,
         onCancel: @escaping @MainActor @Sendable () -> Void
     ) {
         recoveryMessage = message

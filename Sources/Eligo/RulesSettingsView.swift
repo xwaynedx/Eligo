@@ -34,7 +34,10 @@ struct RulesSettingsView: View, AppLocalizing {
     let onAction: (RulesSettingsAction) -> Void
     let onEditRoutingScope: () -> Void
     var appLanguageStore: AppLanguageStore { destinationContext.appLanguageStore }
+    @EnvironmentObject private var sectionSelection: SettingsSectionSelection
+    @Environment(\.controlActiveState) private var controlActiveState
     @State private var searchText = ""
+    @FocusState private var searchFocused: Bool
     @State private var browserFilter: Browser.ID?
 
     static func filteredRules(
@@ -82,6 +85,12 @@ struct RulesSettingsView: View, AppLocalizing {
                     Image(systemName: "magnifyingglass").foregroundStyle(.secondary)
                     TextField(t("Search domains or browsers"), text: $searchText)
                         .textFieldStyle(.plain)
+                        .focused($searchFocused)
+                        .onChange(of: sectionSelection.focusRuleSearch && controlActiveState == .key, initial: true) { _, requested in
+                            guard requested else { return }
+                            searchFocused = true
+                            sectionSelection.focusRuleSearch = false
+                        }
                     if !searchText.isEmpty {
                         Button { searchText = "" } label: { Image(systemName: "xmark.circle.fill") }
                             .buttonStyle(.plain)
@@ -379,10 +388,7 @@ private struct RuleDestinationPopUp: NSViewRepresentable {
         @objc private func choose(_ item: NSMenuItem) {
             // A choice typed on the focused button has no menuDidClose to put the saved one back.
             defer { DispatchQueue.main.async { [weak self] in self?.showSelection() } }
-            // shortcut: an open menu keeps listing a destination withdrawn meanwhile (the Picker
-            // dropped it at once) and choosing it does nothing; rebuild the open menu if that matters.
-            guard let id = item.representedObject as? OpenDestinationID, id != parent.selection,
-                  parent.destinations.contains(where: { $0.id == id }) else { return }
+            guard let id = item.representedObject as? OpenDestinationID, id != parent.selection else { return }
             parent.onSelect(id)
         }
     }

@@ -10,10 +10,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private let defaultBrowserController: DefaultBrowserController
     private let activator = NSRunningApplicationActivator()
     private let browserLauncher = BrowserLauncher()
-    private let applicationPresentationController = ApplicationPresentationController()
+    private let applicationPresentationController: ApplicationPresentationController
     private let updateChecker: UpdateChecker
     private lazy var chooserWindowController = ChooserWindowController(appLanguageStore: appLanguageStore, isStatusItemClick: { [weak self] in
-        self?.menuBarController?.isStatusItemClick($0) == true
+        self?.menuBarController?.isMenuInteraction(in: $0.window, at: $0.locationInWindow) == true
+    }, onWillDismiss: { [applicationPresentationController, urlRouter] reason in
+        applicationPresentationController.panelFocus.panelWillClose(reason, hasQueuedLink: urlRouter.pendingCount > 0)
     }, onDeferLink: { [weak self] link in
         self?.urlRouter.deferLink(link)
         self?.menuBarController?.showDeferredLinkFeedback()
@@ -42,7 +44,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         routingPreferencesStore: routingPreferencesStore,
         appLanguageStore: appLanguageStore,
         editorContext: { [settingsWindowController] in settingsWindowController.pendingRuleContext },
-        onOpenSettings: { [weak self] in self?.showSettings() },
+        onOpenSettings: { [weak self] in self?.settingsWindowController.showFromRecovery() },
         onCreateRule: { [weak self] host, destination, completion in
             self?.settingsWindowController.requestRuleFromChooser(
                 host: host, destination: destination, completion: completion
@@ -58,6 +60,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         launchAtLoginController: LaunchAtLoginController = LaunchAtLoginController(),
         defaultBrowserController: DefaultBrowserController = DefaultBrowserController(),
         urlRouter: URLRouter = URLRouter(),
+        applicationPresentationController: ApplicationPresentationController = ApplicationPresentationController(),
         updateChecker: UpdateChecker = UpdateChecker(),
         replyToOpenOrPrint: @escaping (NSApplication, NSApplication.DelegateReply) -> Void = {
             $0.reply(toOpenOrPrint: $1)
@@ -70,12 +73,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         self.launchAtLoginController = launchAtLoginController
         self.defaultBrowserController = defaultBrowserController
         self.urlRouter = urlRouter
+        self.applicationPresentationController = applicationPresentationController
         self.updateChecker = updateChecker
         self.replyToOpenOrPrint = replyToOpenOrPrint
         super.init()
     }
 
     func applicationWillFinishLaunching(_ notification: Notification) {
+        applicationPresentationController.panelFocus.startObserving()
         // A cold launch can deliver Get URL before didFinishLaunching.
         // URLRouter queues the link until installURLRouterHandler() runs.
         installURLHandler()
@@ -87,11 +92,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         applicationMenuController.install()
         LaunchServicesBrowserManager.registerCurrentApplication()
 
-        aboutWindowController = AboutWindowController(appLanguageStore: appLanguageStore)
+        aboutWindowController = AboutWindowController(
+            appLanguageStore: appLanguageStore,
+            applicationPresentationController: applicationPresentationController
+        )
         welcomeWindowController = WelcomeWindowController(
             appLanguageStore: appLanguageStore,
             browserRepository: browserRepository,
             defaultBrowserController: defaultBrowserController,
+            applicationPresentationController: applicationPresentationController,
             onOpenSettings: { [weak self] in self?.showSettings() },
             onAddFirstRule: { [weak self] in self?.showSettingsRevealingRules() }
         )
@@ -108,7 +117,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             },
             onHelpSetDefaultBrowser: { [weak self] in self?.showSettings() },
             onOpenAbout: { [weak self] in self?.showAbout() },
-            onShowWelcomeGuide: { [weak self] in self?.showWelcomeGuide() },
+            onShowWelcomeGuide: { [weak self] in self?.welcomeWindowController?.show() },
             routingPreferencesStore: routingPreferencesStore,
             appLanguageStore: appLanguageStore,
             updateChecker: updateChecker,
@@ -122,6 +131,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         presentSetupGuideIfActivationIncomplete()
 
         AppLog.app.info("Eligo launched")
+    }
+
+    func applicationWillBecomeActive(_ notification: Notification) {
+        applicationPresentationController.panelFocus.applicationWillBecomeActive()
+    }
+
+    func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
+        if flag { applicationPresentationController.panelFocus.userChoseWindow() }
+        return true
+    }
+
+    func applicationDidResignActive(_ notification: Notification) {
+        applicationPresentationController.panelFocus.clearRequestFocus()
+    }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        applicationPresentationController.panelFocus.stopObserving()
     }
 
     func applicationDidBecomeActive(_ notification: Notification) {
@@ -146,6 +172,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func installURLRouterHandler() {
         urlRouter.setHandler { [weak self] request in
             guard let self else { request.finish(); return }
+            applicationPresentationController.panelFocus.beginRequest(request)
             linkRoutingCoordinator.route(request)
         }
     }
@@ -159,7 +186,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             return
         }
 
-        urlRouter.route(IncomingLink(url: url, source: LinkSourceResolver.source(for: event)))
+        routeExternalLink(IncomingLink(url: url, source: LinkSourceResolver.source(for: event)))
+    }
+
+    private func routeExternalLink(_ link: IncomingLink) {
+        let supported = URLRouter.isSupported(link.url)
+        if supported { applicationPresentationController.panelFocus.prepareForIncomingLink() }
+        urlRouter.route(link)
+        if supported, case let .awaitingUser(context) = urlRouter.phase, context.surface == .ruleEditor {
+            menuBarController?.showQueuedLinkFeedback()
+        }
     }
 
     func application(_ sender: NSApplication, openFiles filenames: [String]) {
@@ -173,7 +209,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
 
             AppLog.routing.info("Received file open request: \(url.absoluteString, privacy: .private)")
-            urlRouter.route(IncomingLink(url: url))
+            routeExternalLink(IncomingLink(url: url))
             acceptedAnyFile = true
         }
 
@@ -196,11 +232,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         // Mark before showing so a crash while presenting cannot loop the window.
         setupGuideStore.markSetupAutoShown()
-        showWelcomeGuide()
-    }
-
-    private func showWelcomeGuide() {
-        welcomeWindowController?.show()
+        welcomeWindowController?.show(userInitiated: false)
     }
 
     /// The complete page's "Add Your First Rule" follow-through: land the

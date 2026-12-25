@@ -286,7 +286,8 @@ final class ChooserSelectionTests: XCTestCase {
         XCTAssertTrue(copy.nextKeyView?.nextKeyView === row)
         XCTAssertTrue(row.nextKeyView === privateButton)
         XCTAssertEqual(privateButton.nextKeyView?.accessibilityIdentifier(), "chooser.createRule")
-        XCTAssertTrue(privateButton.nextKeyView?.nextKeyView === view)
+        XCTAssertEqual(privateButton.nextKeyView?.nextKeyView?.accessibilityIdentifier(), "chooser.cancel")
+        XCTAssertTrue(privateButton.nextKeyView?.nextKeyView?.nextKeyView === view)
     }
 
     func testPrivateSelectionOnUnsupportedRowKeepsNormalSelectionForEnter() {

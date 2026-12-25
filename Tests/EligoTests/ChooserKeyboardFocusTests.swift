@@ -13,7 +13,8 @@ final class ChooserKeyboardFocusTests: XCTestCase {
                 var panel: NSPanel?
                 var actions: [String] = []
                 let controller = ChooserWindowController(appLanguageStore: makeEnglishAppLanguageStore(),
-                    displayPanel: { panel = $0 }, mouseEvents: ChooserMouseEventSource().events, pasteboard: board)
+                    displayPanel: { panel = $0 }, isPanelVisible: { $0.isVisible },
+                    mouseEvents: ChooserMouseEventSource().events, pasteboard: board)
                 let url = URL(string: "https://example.com/recovery")!
                 controller.presentRecovery(link: IncomingLink(url: url, source: .unknown), message: "Recovery required",
                     actions: settingsOnly ? [] : [
@@ -25,6 +26,10 @@ final class ChooserKeyboardFocusTests: XCTestCase {
                     }, onCancel: { actions.append("cancel") })
                 let window = try XCTUnwrap(panel)
                 window.orderFront(nil)
+                XCTAssertTrue(window.styleMask.contains(.nonactivatingPanel))
+                XCTAssertTrue(window.collectionBehavior.contains([.canJoinAllSpaces, .fullScreenAuxiliary]))
+                XCTAssertFalse(window.hidesOnDeactivate)
+                XCTAssertTrue(window.allowsToolTipsWhenApplicationIsInactive)
                 let root = try XCTUnwrap(window.initialFirstResponder)
                 XCTAssertTrue(window.firstResponder === root)
                 XCTAssertEqual(root.accessibilityLabel(), "Action needed")
@@ -69,6 +74,29 @@ final class ChooserKeyboardFocusTests: XCTestCase {
             XCTAssertEqual((presentation.panel.firstResponder as? NSView)?.accessibilityIdentifier(), "chooser.rescan")
             presentation.panel.sendEvent(chooserKeyEvent(keyCode: key, characters: characters, windowNumber: presentation.panel.windowNumber))
             XCTAssertEqual(rescans, 1)
+        }
+    }
+
+    func testFocusedCancelDiscardsOnceWithReturnKeypadEnterOrSpace() throws {
+        for browsers in [makeBrowsers(), []] {
+            for (keyCode, characters) in [(UInt16(36), "\r"), (76, "\u{3}"), (49, " ")] {
+                var completions: [OpenDestinationID?] = []
+                let presentation = try makePresentation(browsers: browsers) { completions.append($0?.id) }
+                defer { presentation.pasteboard.releaseGlobally() }
+                defer { withExtendedLifetime(presentation.controller) {} }
+                let panel = presentation.panel
+                sendTab(to: panel, backwards: true)
+                let cancel = try XCTUnwrap(panel.firstResponder as? NSButton)
+                XCTAssertEqual(cancel.accessibilityIdentifier(), "chooser.cancel")
+                XCTAssertEqual(cancel.accessibilityLabel(), "Cancel")
+                XCTAssertEqual(cancel.accessibilityHelp(), "Escape: discard this link")
+                XCTAssertTrue(completions.isEmpty)
+
+                try pressActivationKey(keyCode, characters: characters, in: panel)
+                XCTAssertFalse(cancel.isEnabled)
+                XCTAssertFalse(cancel.accessibilityPerformPress())
+                XCTAssertEqual(completions, [nil])
+            }
         }
     }
 
@@ -179,6 +207,25 @@ final class ChooserKeyboardFocusTests: XCTestCase {
         }
     }
 
+    func testEditShortcutsStopAtChooserAndLeaveItsCurrentSelectionIntact() throws {
+        let browsers = makeBrowsers()
+        var selections: [OpenDestinationID?] = []
+        let presentation = try makePresentation(browsers: browsers) { selections.append($0?.id) }
+        defer { presentation.pasteboard.releaseGlobally() }
+        defer { withExtendedLifetime(presentation.controller) { presentation.view.onCancel?() } }
+        let panel = presentation.panel
+        XCTAssertTrue(panel.canBecomeMain)
+        for (code, character) in [(UInt16(7), "x"), (8, "c"), (9, "v"), (0, "a")] {
+            let event = chooserKeyEvent(keyCode: code, characters: character, modifiers: .command,
+                                        windowNumber: panel.windowNumber)
+            XCTAssertTrue(panel.performKeyEquivalent(with: event))
+            XCTAssertTrue(panel.firstResponder === presentation.view)
+            XCTAssertTrue(selections.isEmpty)
+        }
+        panel.sendEvent(chooserKeyEvent(keyCode: 36, characters: "\r", windowNumber: panel.windowNumber))
+        XCTAssertEqual(selections, [OpenDestinationID(browserID: browsers[0].id, mode: .normal)])
+    }
+
     func testTabToNormalRowHighlightsAndActivatesThatBrowser() throws {
         let browsers = makeBrowsers()
         for (keyCode, characters) in [(UInt16(36), "\r"), (76, "\u{3}"), (49, " ")] {
@@ -231,6 +278,8 @@ final class ChooserKeyboardFocusTests: XCTestCase {
                 let privateButton = try XCTUnwrap(browserChooserPrivateButton(in: chrome))
 
                 if backwards {
+                    sendTab(to: panel, backwards: true)
+                    XCTAssertEqual((panel.firstResponder as? NSView)?.accessibilityIdentifier(), "chooser.cancel")
                     sendTab(to: panel, backwards: true)
                     XCTAssertEqual((panel.firstResponder as? NSView)?.accessibilityIdentifier(), "chooser.createRule")
                     sendTab(to: panel, backwards: true)
@@ -292,6 +341,8 @@ final class ChooserKeyboardFocusTests: XCTestCase {
         let zen = try XCTUnwrap(rows.last)
         let zenPrivate = try XCTUnwrap(browserChooserPrivateButton(in: zen))
 
+        sendTab(to: presentation.panel, backwards: true)
+        XCTAssertEqual((presentation.panel.firstResponder as? NSView)?.accessibilityIdentifier(), "chooser.cancel")
         sendTab(to: presentation.panel, backwards: true)
         XCTAssertTrue(presentation.panel.firstResponder === zenPrivate)
         sendTab(to: presentation.panel, backwards: true)
@@ -399,10 +450,15 @@ final class ChooserKeyboardFocusTests: XCTestCase {
                           "此用例需要运行 AppKit 事件循环且可激活的应用宿主")
         let board = NSPasteboard(name: .init("EligoTests.Reopen.\(UUID())"))
         defer { board.releaseGlobally() }
+        let settings = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 320, height: 240),
+                                styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        settings.isReleasedWhenClosed = false
+        defer { settings.close() }
         let controller = ChooserWindowController(appLanguageStore: makeEnglishAppLanguageStore(),
             mouseEvents: ChooserMouseEventSource().events, pasteboard: board)
         var completed: [OpenDestinationID?] = []
         func present(_ browsers: [Browser]) throws -> (panel: NSPanel, view: ChooserView) {
+            settings.makeKeyAndOrderFront(nil)
             controller.present(
                 link: IncomingLink(url: URL(string: "https://example.com/reopen")!),
                 destinations: DestinationCatalog(enabledBrowsers: browsers).destinations,
@@ -411,15 +467,21 @@ final class ChooserKeyboardFocusTests: XCTestCase {
             let panel = try XCTUnwrap(app.windows.compactMap { $0 as? NSPanel }.first { $0.delegate === controller })
             let view = try XCTUnwrap(browserChooserView(in: panel.contentView))
             let deadline = Date(timeIntervalSinceNow: 3)
-            while (!app.isActive || !panel.isKeyWindow) && Date() < deadline {
+            while !controller.isInFront && Date() < deadline {
                 if let event = app.nextEvent(matching: .any, until: Date(timeIntervalSinceNow: 0.02),
                                              inMode: .default, dequeue: true) {
                     app.sendEvent(event)
                 }
             }
-            XCTAssertTrue(app.isActive)
+            XCTAssertTrue(controller.isInFront)
+            XCTAssertTrue(panel.styleMask.contains(.nonactivatingPanel))
+            XCTAssertTrue(panel.isOnActiveSpace)
+            XCTAssertTrue(panel.occlusionState.contains(.visible))
             XCTAssertTrue(panel.isVisible)
             XCTAssertTrue(app.keyWindow === panel)
+            XCTAssertTrue(app.mainWindow === panel)
+            XCTAssertTrue(settings.isVisible)
+            XCTAssertFalse(settings.isMiniaturized)
             return (panel, view)
         }
 
@@ -436,6 +498,13 @@ final class ChooserKeyboardFocusTests: XCTestCase {
         let reopened = try present([browsers[29], browsers[0]])
         defer { reopened.view.onCancel?() }
         XCTAssertFalse(reopened.panel === first.panel)
+        XCTAssertTrue(reopened.panel.firstResponder === reopened.view)
+        settings.makeKeyAndOrderFront(nil)
+        XCTAssertTrue(app.mainWindow === settings)
+        XCTAssertFalse(controller.isInFront)
+        controller.bringToFront()
+        XCTAssertTrue(controller.isInFront)
+        XCTAssertTrue(app.mainWindow === reopened.panel)
         XCTAssertTrue(reopened.panel.firstResponder === reopened.view)
         sendTab(to: reopened.panel)
         XCTAssertEqual((reopened.panel.firstResponder as? NSView)?.accessibilityIdentifier(), "chooser.copyLink")
@@ -522,6 +591,8 @@ final class ChooserKeyboardFocusTests: XCTestCase {
                 displayedPanel = panel
                 if showPanel { panel.orderFront(nil) }
             },
+            // Offscreen responders exercise key dispatch without a WindowServer.
+            isPanelVisible: { !showPanel || $0.isVisible },
             screenGeometry: { (NSRect(x: 0, y: 0, width: 1280, height: 720), NSPoint(x: 640, y: 360)) },
             mouseEvents: ChooserMouseEventSource().events, pasteboard: board
         )

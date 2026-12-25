@@ -46,7 +46,7 @@ Hover over the link or hold Option to preview the full URL in a separate popover
 | Shift + Return | Open the selected browser's Private destination |
 | ⌘Return | Prefill a rule for this site using the currently highlighted destination |
 
-Private actions and shortcuts are available for HTTP and HTTPS links. Local HTML files (`.html`, `.htm`, and `.xhtml`) open in Normal mode.
+Private actions and shortcuts are available for HTTP and HTTPS links and local HTML files (`.html`, `.htm`, and `.xhtml`). Local files always show the chooser with Normal mode selected by default.
 
 On layouts such as French AZERTY, typing a top-row digit requires Shift, so that key combination requests Private mode. For Normal mode, use the numeric keypad or select the browser with ↑ / ↓ and press Return.
 
@@ -56,9 +56,11 @@ The chooser initially selects the Normal destination of the most recently used b
 
 ### Deferring and returning to a link
 
-Clicking outside the Browser Chooser or a recovery panel defers the link instead of discarding it. The panel fades out and a brief menu-bar message says the link is still pending. Deferred links are listed newest first in the Eligo menu with their source where available. While another routing request is active, recall rows are unavailable; when no request is active, choosing a row starts routing that link again immediately.
+Click outside the Browser Chooser or a recovery panel to defer the link. The panel fades out and a brief menu-bar message says the link is still pending. To discard the current link, click Cancel or press Esc. If the URL preview is open, Esc closes it first. Switching apps alone leaves the link in place.
 
-A recalled link never opens automatically: even when it matches a Domain Rule or the Bypass Destination, the user must choose a destination before the link opens. If delivery was uncertain before the link was deferred, the chooser shown after a menu recall warns that the link may already have been opened; continuing the original recovery flow directly does not repeat that warning. Esc remains the explicit discard gesture in the chooser, and recovery panels keep their Esc/Cancel discard behavior. Passive focus loss neither discards nor defers a link. Deferred links are session memory only and are cleared when Eligo quits.
+The Eligo menu lists the 10 most recently deferred links, newest first, with their sources when available. Earlier links remain available in a submenu. Choose a link to return to it once the current request is finished. A recalled link always asks for a destination, even when it matches a Domain Rule or the Bypass Destination. If delivery was uncertain before deferral, the chooser warns that the link may already have opened. Continuing the original recovery flow directly skips that warning.
+
+Clear All Deferred Links… asks you to confirm the number of links to discard. It keeps the current link, queued links, and any links deferred while the confirmation is open. Deferred links are stored in memory and cleared when Eligo quits.
 
 ### Creating and managing rules
 
