@@ -63,7 +63,7 @@ final class ApplicationPresentationControllerTests: XCTestCase {
         stack.frontToBack = [2, 3, 10, 4, 1, 20]
         XCTAssertEqual(order.restore(), .restored)
         XCTAssertEqual(stack.moves, [[3, 20], [2, 10], [1, 10]])
-        XCTAssertEqual(order.restore(), .unchanged)
+        XCTAssertNil(order.restore(), "The activation must be consumed exactly once")
         XCTAssertEqual(stack.moves.count, 3)
     }
 
@@ -274,6 +274,46 @@ final class ApplicationPresentationControllerTests: XCTestCase {
             request.finish()
             XCTAssertFalse(focus.isHandingOff)
         }
+    }
+
+    func testLinkQueuedDuringRuleEditingReturnsToRecentSenderOnlyForAFreshActivation() {
+        for expired in [false, true] {
+            let stack = SimulatedWindowStack()
+            let focus = stack.makeFocus()
+            let source = ControlledActivationApplication()
+            let request = makeRequest()
+            focus.beginRequest(request)
+            request.enter(.awaitingUser(UserInteractionContext(.ruleEditor, isInFront: { true }, bringToFront: {})))
+            focus.applicationActivated(source)
+            focus.applicationWillBecomeActive()
+            stack.now = expired ? 0.25 : 0.03
+            stack.frontToBack = [1, 10]
+            focus.prepareForIncomingLink()
+            focus.prepareForIncomingLink()
+            XCTAssertEqual(stack.moves, expired ? [] : [[1, 10]])
+            XCTAssertEqual(source.activationCount, expired ? 0 : 1)
+            XCTAssertEqual(focus.isHandingOff, !expired)
+            XCTAssertFalse(request.finished)
+            focus.userChoseWindow()
+            XCTAssertFalse(focus.isHandingOff)
+            request.finish()
+        }
+    }
+
+    func testQueuedRuleLinkNeverActivatesAnOldSenderOverAnotherApplication() {
+        let stack = SimulatedWindowStack()
+        let source = ControlledActivationApplication()
+        let other = ControlledActivationApplication(processIdentifier: 43)
+        let focus = LinkPanelFocusController(windowOrder: stack.order, frontmost: { other })
+        let request = makeRequest()
+        focus.beginRequest(request)
+        request.enter(.awaitingUser(UserInteractionContext(.ruleEditor, isInFront: { false }, bringToFront: {})))
+        focus.applicationActivated(source)
+        focus.applicationWillBecomeActive()
+        focus.prepareForIncomingLink()
+        XCTAssertEqual(source.activationCount, 0)
+        XCTAssertFalse(focus.isHandingOff)
+        request.finish()
     }
 
     func testCancelReturnsToTheApplicationInFrontBeforeLinkActivation() {

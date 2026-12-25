@@ -106,8 +106,10 @@ final class SettingsWindowController: NSWindowController, NSWindowDelegate {
 
     var pendingRuleContext: UserInteractionContext {
         UserInteractionContext(.ruleEditor, isInFront: { [weak self] in
-            guard let window = self?.window else { return false }
-            return NSApp.isActive && window.isVisible && window.isOnActiveSpace && !window.isMiniaturized && Self.frontmostSheet(in: window).isKeyWindow
+            guard let self, let window, NSApp.isActive, window.isVisible, window.isOnActiveSpace,
+                  !window.isMiniaturized, !applicationPresentationController.panelFocus.isHandingOff else { return false }
+            let editor = Self.frontmostSheet(in: window)
+            return editor.isKeyWindow && editor.occlusionState.contains(.visible)
         }, bringToFront: { [weak self] in
             guard let self, let window else { return }
             applicationPresentationController.settingsWillShow()

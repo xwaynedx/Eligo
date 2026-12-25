@@ -109,6 +109,39 @@ final class AppDelegateOpenFilesTests: XCTestCase {
         XCTAssertEqual(stack.moves.count, 1)
     }
 
+    func testFilesQueuedWhileEditingOnAnotherSpaceReturnFocusAndKeepTheOriginalRequest() throws {
+        let stack = SimulatedWindowStack()
+        stack.eligibleWindows = []
+        let focus = stack.makeFocus()
+        let fixture = try OpenFilesFixture(panelFocus: focus)
+        defer { fixture.cleanup() }
+        let source = ControlledActivationApplication()
+        let editor = UserInteractionContext(.ruleEditor, isInFront: { false }, bringToFront: {})
+        var requests: [RoutingRequest] = []
+        fixture.router.setHandler { request in
+            focus.beginRequest(request)
+            requests.append(request)
+        }
+        fixture.router.route(IncomingLink(url: URL(string: "https://example.com/edit")!))
+        let original = try XCTUnwrap(requests.first)
+        original.enter(.awaitingUser(editor))
+        focus.applicationActivated(source)
+        fixture.delegate.applicationWillBecomeActive(Notification(name: NSApplication.willBecomeActiveNotification))
+        fixture.delegate.application(NSApplication.shared, openFiles: ["/tmp/ignored.txt", "/tmp/a.html", "/tmp/b.htm"])
+        XCTAssertEqual(source.activationCount, 1)
+        XCTAssertTrue(stack.moves.isEmpty)
+        XCTAssertTrue(original.isAwaiting(editor))
+        XCTAssertEqual(fixture.router.pendingCount, 2)
+        XCTAssertEqual(requests.count, 1)
+        focus.applicationActivated(source)
+        XCTAssertFalse(focus.isHandingOff)
+        original.finish()
+        try XCTUnwrap(requests.last).finish()
+        XCTAssertEqual(requests.map { $0.link.url.lastPathComponent }, ["edit", "a.html", "b.htm"])
+        try XCTUnwrap(requests.last).finish()
+        XCTAssertNil(fixture.router.activeRequestID)
+    }
+
     func testColdAndWarmBatchesReplyOnceAndActuallyRetainOrDeliverEverySupportedFile() throws {
         let batches: [(files: [String], accepted: [String])] = [
             ([], []),

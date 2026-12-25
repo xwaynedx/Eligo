@@ -316,6 +316,8 @@ final class AppLanguageStore: ObservableObject {
         "%ld links waiting": "还有 %ld 个链接等待处理",
         "1 link waiting": "还有 1 个链接等待处理",
         "Return to Pending Link": "返回当前待处理链接",
+        "Link queued": "新链接已排队",
+        "To continue editing your rule, choose “Return to Pending Link” from the Eligo menu.": "在 Eligo 菜单中选择“返回当前待处理链接”，继续编辑规则。",
         "Stop Waiting for Browser Activation and Continue": "停止等待浏览器激活并继续",
         "Open Settings": "打开设置",
         "Unavailable destination": "不可用的目标",

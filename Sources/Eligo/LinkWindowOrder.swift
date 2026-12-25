@@ -57,20 +57,21 @@ final class LinkWindowOrder {
         self.orderBelow = orderBelow
     }
 
-    func capture() {
+    func capture(includingEmpty: Bool = false) {
         let time = now()
         let order = snapshot()
-        captured = order.eligibleWindows.isEmpty ? nil : (order, time)
+        captured = includingEmpty || !order.eligibleWindows.isEmpty ? (order, time) : nil
     }
 
     func discard() {
         captured = nil
     }
 
-    func restore() -> Restoration {
-        guard let (before, time) = captured else { return .unchanged }
+    func restore() -> Restoration? {
+        guard let (before, time) = captured else { return nil }
         discard()
         guard now() - time < Self.activationLifetime else { return .expired }
+        guard !before.eligibleWindows.isEmpty else { return .unchanged }
         return Self.restore(from: before, to: snapshot(), orderBelow: orderBelow)
     }
 

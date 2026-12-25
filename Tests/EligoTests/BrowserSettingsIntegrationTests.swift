@@ -145,7 +145,7 @@ final class BrowserSettingsIntegrationTests: XCTestCase {
         ) async throws -> Bool {
             let ready = try await waitUntil(timeout: 3) {
                 app.isActive && window.isVisible && window.isOnActiveSpace && !window.isMiniaturized &&
-                app.keyWindow === pasteSheet && pasteSheet.isKeyWindow
+                app.keyWindow === pasteSheet && pasteSheet.isKeyWindow && pasteSheet.occlusionState.contains(.visible)
             }
             if !ready {
                 let osFront = NSWorkspace.shared.frontmostApplication?.processIdentifier == ProcessInfo.processInfo.processIdentifier

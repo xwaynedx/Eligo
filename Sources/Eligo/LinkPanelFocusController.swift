@@ -89,18 +89,28 @@ final class LinkPanelFocusController: NSObject {
         guard previousApplication != nil else { return }
         // A pending panel may have lost focus to the sender of another link.
         if case let .awaitingUser(context) = request?.phase, context.surface != .ruleEditor, context.isInFront() { return }
-        windowOrder.capture()
+        // A full-screen sender can activate Eligo while the editor is on another Space.
+        windowOrder.capture(includingEmpty: awaitingRuleEditor)
+    }
+
+    private var awaitingRuleEditor: Bool {
+        guard case let .awaitingUser(context) = request?.phase else { return false }
+        return context.surface == .ruleEditor
     }
 
     func prepareForIncomingLink() {
-        switch windowOrder.restore() {
-        case .unchanged:
-            break
-        case .expired:
+        guard let restoration = windowOrder.restore() else { return }
+        if restoration == .expired {
             // Drop the stale return destination for the new link, without
             // interrupting a handoff already in progress for an earlier one.
             previousApplication = nil
-        case .restored, .anchorDisappeared:
+            return
+        }
+        if awaitingRuleEditor {
+            // The new link will wait behind the draft. No chooser will take the
+            // keyboard, so return it to the application that was just displaced.
+            if frontmost()?.processIdentifier == ownPID { returnFocus(to: previousApplication) }
+        } else if restoration == .restored || restoration == .anchorDisappeared {
             // A raised editor can still receive input if its anchor closed.
             // Protect it immediately, including while an earlier request settles.
             handoff = request?.finished == false ? .routing : .incomingLink
@@ -136,7 +146,11 @@ final class LinkPanelFocusController: NSObject {
             handoff = .routing
             return
         }
-        guard let target = returnTarget, !target.isTerminated else { return }
+        returnFocus(to: returnTarget)
+    }
+
+    private func returnFocus(to target: (any ActivationApplication)?) {
+        guard let target, !target.isTerminated else { return }
         returnTarget = nil
         previousApplication = nil
         // Request the transfer before orderOut can synchronously choose a new key window.

@@ -6,8 +6,9 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private static let visibleDeferredLinkLimit = 10
     private let router: URLRouter
     private let activator: any ApplicationActivating
-    private let presentClearConfirmation: (NSAlert) -> NSApplication.ModalResponse
-    private weak var clearConfirmationWindow: NSWindow?
+    private let presentClearConfirmation: (LinkMenuPanel) -> Void
+    private var clearConfirmationWindow: LinkMenuPanel?
+    private var queuedLinkNotice: LinkMenuPanel?
     private var pendingItems: [NSMenuItem] = []
     let menu = NSMenu()
     private let statusItem: NSStatusItem
@@ -44,12 +45,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         router: URLRouter, activator: any ApplicationActivating,
         statusItem: NSStatusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength),
         urlOpener: @escaping (URL) -> Void = { NSWorkspace.shared.open($0) },
-        presentClearConfirmation: @escaping (NSAlert) -> NSApplication.ModalResponse = { alert in
-            // A status item can open its menu while another app still receives keystrokes.
-            NSApp.activate(ignoringOtherApps: true)
-            alert.window.makeKeyAndOrderFront(nil)
-            return alert.runModal()
-        },
+        presentClearConfirmation: @escaping (LinkMenuPanel) -> Void = { $0.makeKeyAndOrderFront(nil) },
         onQuit: @escaping () -> Void
     ) {
         self.router = router
@@ -252,23 +248,20 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     @objc private func clearDeferredLinks(_ sender: NSMenuItem) {
-        guard sender.menu === menu, clearConfirmationWindow == nil else { return }
-        // The modal run loop can receive new links while the user is deciding.
-        let ids = Set(router.deferredLinkStore.items.map(\.id))
-        let alert = NSAlert()
-        alert.messageText = ids.count == 1 ? appLanguageStore.text("Clear 1 deferred link?")
-            : appLanguageStore.format("Clear %ld deferred links?", ids.count)
-        alert.informativeText = appLanguageStore.text("This can’t be undone. The current link and queued links will be kept.")
-        alert.addButton(withTitle: appLanguageStore.text("Cancel")).keyEquivalent = "\u{1b}"
-        let clear = alert.addButton(withTitle: appLanguageStore.text("Clear"))
-        clear.hasDestructiveAction = true
-        clear.keyEquivalent = ""
-        alert.window.level = .modalPanel
-        clearConfirmationWindow = alert.window
-        defer { clearConfirmationWindow = nil }
-        if presentClearConfirmation(alert) == .alertSecondButtonReturn {
-            router.clearDeferredLinks(ids)
+        guard sender.menu === menu else { return }
+        if let clearConfirmationWindow {
+            presentClearConfirmation(clearConfirmationWindow)
+            return
         }
+        // New links may be deferred while the confirmation is open.
+        let ids = Set(router.deferredLinkStore.items.map(\.id))
+        let panel = LinkMenuPanel(language: appLanguageStore, purpose: .clearDeferredLinks(count: ids.count) { [weak self] confirmed in
+            guard let self else { return }
+            clearConfirmationWindow = nil
+            if confirmed { router.clearDeferredLinks(ids) }
+        })
+        clearConfirmationWindow = panel
+        presentClearConfirmation(panel)
     }
 
     @objc private func toggleAlwaysShowChooser() {
@@ -394,6 +387,21 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             showTransientConfirmation(text)
             NSAccessibility.post(element: button, notification: .announcementRequested,
                                  userInfo: [.announcement: text, .priority: NSAccessibilityPriorityLevel.high.rawValue])
+        }
+    }
+
+    func showQueuedLinkFeedback() {
+        queuedLinkNotice?.orderOut(nil)
+        let notice = LinkMenuPanel(language: appLanguageStore, purpose: .queued)
+        queuedLinkNotice = notice
+        notice.orderFrontRegardless()
+        NSAccessibility.post(element: notice, notification: .announcementRequested,
+                             userInfo: [.announcement: notice.title + ". " + notice.detail.stringValue,
+                                        .priority: NSAccessibilityPriorityLevel.high.rawValue])
+        DispatchQueue.main.asyncAfter(deadline: .now() + 3.5) { [weak self, weak notice] in
+            guard let self, let notice, queuedLinkNotice === notice else { return }
+            notice.orderOut(nil)
+            queuedLinkNotice = nil
         }
     }
 

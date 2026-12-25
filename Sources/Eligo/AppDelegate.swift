@@ -190,10 +190,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func routeExternalLink(_ link: IncomingLink) {
-        if URLRouter.isSupported(link.url) {
-            applicationPresentationController.panelFocus.prepareForIncomingLink()
-        }
+        let supported = URLRouter.isSupported(link.url)
+        if supported { applicationPresentationController.panelFocus.prepareForIncomingLink() }
         urlRouter.route(link)
+        if supported, case let .awaitingUser(context) = urlRouter.phase, context.surface == .ruleEditor {
+            menuBarController?.showQueuedLinkFeedback()
+        }
     }
 
     func application(_ sender: NSApplication, openFiles filenames: [String]) {
