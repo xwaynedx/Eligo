@@ -80,6 +80,9 @@ final class URLRouterTests: XCTestCase {
         XCTAssertTrue(URLRouter.isSupported(URL(string: "https://example.com")!))
         XCTAssertTrue(URLRouter.isSupported(URL(string: "http://example.com")!))
         XCTAssertTrue(URLRouter.isSupported(URL(fileURLWithPath: "/tmp/page.html")))
+        XCTAssertTrue(URLRouter.isSupported(NSURL(string: "file:relative.html")! as URL))
+        XCTAssertFalse(URLRouter.isSupported(NSURL(string: "file:notes.txt?name=a.html#b.htm")! as URL))
+        XCTAssertFalse(URLRouter.isSupported(NSURL(string: "file:page.html%2F")! as URL))
         XCTAssertFalse(URLRouter.isSupported(URL(string: "mailto:test@example.com")!))
         XCTAssertFalse(URLRouter.isSupported(URL(fileURLWithPath: "/tmp/notes.txt")))
     }

@@ -944,12 +944,16 @@ final class ActivationQueueIntegrationTests: XCTestCase {
     }
 
     func testRemoteAndRelativeHTMLFilesKeepOnlyNormalOpening() async throws {
-        for string in ["file://server/share/a.html", "file:relative.html"] {
+        let files = [
+            try XCTUnwrap(URL(string: "file://server/share/a.html")),
+            try XCTUnwrap(URL(string: "file:relative.html")),
+            try XCTUnwrap(NSURL(string: "file:dir/relative%2EHTM?preview=1#top")) as URL
+        ]
+        for file in files {
             let f = try ActivationQueueFixture()
             defer { f.cleanup() }
-            let file = try XCTUnwrap(URL(string: string))
             f.router.route(IncomingLink(url: file))
-            let task = try XCTUnwrap(f.routeTasks.first)
+            let task = try XCTUnwrap(f.routeTasks.first, file.absoluteString)
             await task.value
             let panel = try XCTUnwrap(f.panels.first)
             let view = try f.chooserView(0)

@@ -4,7 +4,16 @@ extension URL {
     var isSupportedLink: Bool {
         let scheme = self.scheme?.lowercased()
         if scheme == "http" || scheme == "https" { return true }
-        return isFileURL && ["html", "htm", "xhtml"].contains(pathExtension.lowercased())
+        guard isFileURL else { return false }
+
+        var fileExtension = pathExtension
+        // NSURL can treat file:page.html as opaque. Use a hierarchical file URL
+        // only for extension lookup so encoded slashes stay part of the filename.
+        if fileExtension.isEmpty, let path = URLComponents(string: absoluteString)?.percentEncodedPath,
+           !path.hasPrefix("/") {
+            fileExtension = URL(string: "file:///\(path)")?.pathExtension ?? ""
+        }
+        return ["html", "htm", "xhtml"].contains(fileExtension.lowercased())
     }
 
     fileprivate var hasAbsoluteLocalPath: Bool {
