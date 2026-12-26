@@ -141,6 +141,12 @@ final class MenuBarDeferredLinkTests: XCTestCase {
         XCTAssertTrue(panel.initialFirstResponder === panel.buttons[0])
         XCTAssertTrue(panel.buttons[0].nextKeyView === panel.buttons[1])
         XCTAssertTrue(panel.buttons[1].nextKeyView === panel.buttons[0])
+        XCTAssertTrue(panel.firstResponder === panel.buttons[0])
+        for expected in [panel.buttons[1], panel.buttons[0]] {
+            panel.sendEvent(chooserKeyEvent(keyCode: ChooserKeyTranslator.tab, characters: "\t",
+                                           windowNumber: panel.windowNumber))
+            XCTAssertTrue(panel.firstResponder === expected, "Tab should focus \(expected.title)")
+        }
         for (code, character) in [(UInt16(7), "x"), (8, "c"), (9, "v"), (0, "a")] {
             let event = chooserKeyEvent(keyCode: code, characters: character, modifiers: .command,
                                         windowNumber: panel.windowNumber)

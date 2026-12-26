@@ -24,9 +24,9 @@ final class LinkMenuPanel: LinkPanel {
             heading = NSTextField(labelWithString: count == 1 ? language.text("Clear 1 deferred link?")
                 : language.format("Clear %ld deferred links?", count))
             detail = NSTextField(wrappingLabelWithString: language.text("This can’t be undone. The current link and queued links will be kept."))
-            let cancel = NSButton(title: language.text("Cancel"), target: nil, action: #selector(cancelClear))
+            let cancel = ChooserActionButton(title: language.text("Cancel"), target: nil, action: #selector(cancelClear))
             cancel.keyEquivalent = "\u{1b}"
-            let clear = NSButton(title: language.text("Clear"), target: nil, action: #selector(confirmClear))
+            let clear = ChooserActionButton(title: language.text("Clear"), target: nil, action: #selector(confirmClear))
             clear.hasDestructiveAction = true
             cancel.nextKeyView = clear
             clear.nextKeyView = cancel
@@ -61,7 +61,6 @@ final class LinkMenuPanel: LinkPanel {
             stack.setCustomSpacing(14, after: detail)
             stack.addArrangedSubview(row)
             row.trailingAnchor.constraint(equalTo: detail.trailingAnchor).isActive = true
-            initialFirstResponder = buttons.first
         }
 
         let size = stack.fittingSize
@@ -75,6 +74,11 @@ final class LinkMenuPanel: LinkPanel {
         background.addSubview(stack)
         contentView = background
         setContentSize(size)
+        if let cancel = buttons.first {
+            // With Keyboard Navigation off, AppKit can leave focus on the panel itself.
+            initialFirstResponder = cancel
+            makeFirstResponder(cancel)
+        }
         if let screen = NSScreen.screens.first(where: { $0.frame.contains(NSEvent.mouseLocation) }) ?? NSScreen.main {
             let frame = screen.visibleFrame
             let y = buttons.isEmpty ? frame.maxY - size.height - 24 : frame.midY - size.height / 2
