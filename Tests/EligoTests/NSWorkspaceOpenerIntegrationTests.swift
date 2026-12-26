@@ -6,6 +6,35 @@ import XCTest
 
 @MainActor
 final class NSWorkspaceOpenerIntegrationTests: XCTestCase {
+    // Share the registered app, never its processes or their launch receipts.
+    private static var sharedFixture: WorkspaceForwardingFixture?
+
+    private func makeWorkspaceForwardingFixture() async throws -> WorkspaceForwardingFixture {
+        if let existing = Self.sharedFixture {
+            try await existing.prepareForReuse()
+            return existing
+        }
+        let fixture = try await WorkspaceForwardingFixture(showsWindows: false)
+        Self.sharedFixture = fixture
+        return fixture
+    }
+
+    override nonisolated func tearDown() async throws {
+        try await Self.sharedFixture?.stopApplications()
+        try await super.tearDown()
+    }
+
+    override class func tearDown() {
+        MainActor.assumeIsolated {
+            if let fixture = sharedFixture {
+                do { try fixture.unregister() }
+                catch { XCTFail("Failed to unregister shared fixture: \(error)") }
+                sharedFixture = nil
+            }
+        }
+        super.tearDown()
+    }
+
     func testColdLaunchForwardsCompleteOrderedArgumentsAndApplicationIdentity() async throws {
         let fixture = try await makeWorkspaceForwardingFixture()
         let arguments = ["--incognito", "--", "https://fixture.invalid/cold?request=\(UUID().uuidString)"]
@@ -303,18 +332,17 @@ private final class RecordingDiscoveryActivationSystem: ApplicationActivationSys
 }
 
 @MainActor
-extension XCTestCase {
-    fileprivate func requireDesktopSession() throws {
-        guard CGSessionCopyCurrentDictionary() != nil else {
-            workspaceFixtureEvent("environment.unavailable", ["reason": "No WindowServer session; skip is not desktop acceptance"])
-            throw XCTSkip("Real NSWorkspace integration requires a macOS graphical session; not acceptance proof")
-        }
+private func requireDesktopSession() throws {
+    guard CGSessionCopyCurrentDictionary() != nil else {
+        workspaceFixtureEvent("environment.unavailable", ["reason": "No WindowServer session; skip is not desktop acceptance"])
+        throw XCTSkip("Real NSWorkspace integration requires a macOS graphical session; not acceptance proof")
     }
+}
 
-    func makeWorkspaceForwardingFixture(showsWindows: Bool = false) async throws -> WorkspaceForwardingFixture {
-        try requireDesktopSession()
-        let tools = try WorkspaceFixtureTools.prepared.get()
-        let fixture = try await WorkspaceForwardingFixture(tools: tools, showsWindows: showsWindows)
+@MainActor
+extension XCTestCase {
+    func makeWorkspaceForwardingFixture(showsWindows: Bool) async throws -> WorkspaceForwardingFixture {
+        let fixture = try await WorkspaceForwardingFixture(showsWindows: showsWindows)
         addTeardownBlock { try await fixture.cleanup() }
         return fixture
     }
@@ -355,8 +383,12 @@ final class WorkspaceForwardingFixture {
     let bundleIdentifier: String
     let appURL: URL
     private let root: URL
+    private var launchPIDs: Set<pid_t> = []
+    private var stoppedPIDs: [pid_t] = []
 
-    fileprivate init(tools: WorkspaceFixtureTools, showsWindows: Bool) async throws {
+    fileprivate init(showsWindows: Bool) async throws {
+        try requireDesktopSession()
+        let tools = try WorkspaceFixtureTools.prepared.get()
         let identity = UUID().uuidString.lowercased()
         bundleIdentifier = "test.eligo.nsworkspace.\(identity)"
         root = WorkspaceFixtureTools.temporaryDirectory.appendingPathComponent("EligoWorkspaceFixture-\(identity)", isDirectory: true)
@@ -397,6 +429,7 @@ final class WorkspaceForwardingFixture {
     }
 
     func record(for application: NSRunningApplication) async throws -> Record {
+        launchPIDs.insert(application.processIdentifier)
         let url = root.appendingPathComponent("records/\(application.processIdentifier).json")
         guard try await waitUntil(timeout: 5, { FileManager.default.fileExists(atPath: url.path) }) else {
             throw WorkspaceFixtureError.operation("Fixture did not produce a launch record for PID \(application.processIdentifier)")
@@ -415,15 +448,40 @@ final class WorkspaceForwardingFixture {
         return try JSONDecoder().decode([URL].self, from: Data(contentsOf: url))
     }
 
-    func cleanup(phase: String = "teardown") async throws {
+    fileprivate func prepareForReuse() async throws {
+        // One test runs three launch scenarios before XCTest calls tearDown.
+        try await stopApplications()
+        let records = root.appendingPathComponent("records")
+        for file in try FileManager.default.contentsOfDirectory(at: records, includingPropertiesForKeys: nil) {
+            try FileManager.default.removeItem(at: file)
+        }
+    }
+
+    fileprivate func stopApplications() async throws {
         let applications = runningApplications
-        let processIdentifiers = applications.map(\.processIdentifier)
+        launchPIDs.formUnion(applications.map(\.processIdentifier))
+        guard !launchPIDs.isEmpty else { return }
         for application in applications { application.terminate() }
         if try await !waitUntil(timeout: 2, { self.runningApplications.isEmpty }) {
             for application in runningApplications { application.forceTerminate() }
         }
         let stopped = try await waitUntil(timeout: 3) { self.runningApplications.isEmpty }
-        let pidsGone = try await waitUntil(timeout: 3) { processIdentifiers.allSatisfy { !workspaceProcessExists($0) } }
+        let pidsGone = try await waitUntil(timeout: 3) { self.launchPIDs.allSatisfy { !workspaceProcessExists($0) } }
+        guard stopped, pidsGone else { throw WorkspaceFixtureError.operation("Fixture processes did not exit") }
+        workspaceFixtureEvent("fixture.stopped", ["bundleID": bundleIdentifier, "pids": launchPIDs.sorted()])
+        stoppedPIDs.append(contentsOf: launchPIDs.sorted())
+        launchPIDs.removeAll()
+    }
+
+    fileprivate func cleanup(phase: String = "teardown") async throws {
+        try await stopApplications()
+        try unregister(phase: phase)
+    }
+
+    fileprivate func unregister(phase: String = "teardown") throws {
+        let processIdentifiers = stoppedPIDs + launchPIDs.sorted()
+        let stopped = runningApplications.isEmpty
+        let pidsGone = processIdentifiers.allSatisfy { !workspaceProcessExists($0) }
         // Registry I/O must not prevent stopping an already identified fixture.
         let registrationBefore = try registrationPaths()
         if registrationBefore.contains(where: { $0 != appURL.resolvingSymlinksInPath().path }) {

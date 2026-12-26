@@ -81,6 +81,7 @@ jobs:
         run: swift build 2>&1 | tee "$RUNNER_TEMP/ci-debug-build.log"
 
       - name: Build Universal Release
+        if: ${{ github.event_name != 'pull_request' || matrix.os != 'macos-15' }}
         run: swift build -c release --arch arm64 --arch x86_64 2>&1 | tee "$RUNNER_TEMP/ci-release-build.log"
 
       - name: Test
@@ -93,6 +94,7 @@ jobs:
           python3 script/test-appkit.py "$test_bin_path/EligoPackageTests.xctest"
 
       - name: Test local build and installation scripts
+        if: ${{ github.event_name != 'pull_request' || matrix.os != 'macos-15' }}
         run: python3 script/test-build-and-run.py 2>&1 | tee "$RUNNER_TEMP/ci-build-script-tests.log"
 
       - name: Build and smoke-test routing recovery CLI
