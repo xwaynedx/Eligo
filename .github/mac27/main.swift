@@ -17,7 +17,7 @@ enum Check {
         catch { fatalError("Cannot record \(name): \(error)") }
     }
     static func log(_ message: String) {
-        let text = "\(String(format: "%.3f", now)) \(Bundle.main.bundleIdentifier ?? "?") \(message) front=\(front?.bundleIdentifier ?? "-") pid=\(front?.processIdentifier ?? -1)\n"
+        let text = "\(message) t=\(String(format: "%.3f", now)) app=\(Bundle.main.bundleIdentifier ?? "?") front=\(front?.bundleIdentifier ?? "-") pid=\(front?.processIdentifier ?? -1)\n"
         FileHandle.standardOutput.write(Data(text.utf8))
     }
     static func fail(_ why: String) -> Never {
@@ -285,8 +285,11 @@ final class Host {
     func checkChrome(_ controller: MenuBarController) async {
         guard await Check.wait(40, { Check.has("source-ready") }) else { Check.fail("No source for warm recall") }
         await Check.pause(500)
+        let expectedPID = try! String(contentsOf: Check.file("warm-pid"), encoding: .utf8)
         let running = NSRunningApplication.runningApplications(withBundleIdentifier: Check.chromeID).filter { !$0.isTerminated }
-        guard running.count == 1, let chrome = running.first, chrome.isFinishedLaunching, Check.has("normal-ready"),
+        Check.log("::notice title=Warm precondition::expectedPID=\(expectedPID) Chrome=\(running.map(\.processIdentifier))")
+        guard running.count == 1, let chrome = running.first, String(chrome.processIdentifier) == expectedPID,
+              chrome.isFinishedLaunching, Check.has("normal-ready"),
               Check.front?.bundleIdentifier == Check.sourceID else { Check.fail("Warm Chrome/source precondition failed") }
         let url = URL(string: try! String(contentsOf: Check.file("link"), encoding: .utf8))!
         let deferred = router.deferLink(IncomingLink(url: url))
@@ -294,7 +297,7 @@ final class Host {
         controller.menuNeedsUpdate(menu)
         guard let index = menu.items.firstIndex(where: { $0.representedObject as? DeferredID == deferred.id }),
               menu.items[index].isEnabled, controller.validateMenuItem(menu.items[index]) else { Check.fail("No deferred menu item") }
-        Check.log("Chrome already running pid=\(chrome.processIdentifier); recall menu item=\(menu.items[index].title)")
+        Check.log("::notice title=Menu recall::Chrome already running pid=\(chrome.processIdentifier); recall menu item=\(menu.items[index].title)")
         menu.performActionForItem(at: index)
         guard !router.deferredLinkStore.contains(deferred.id), router.activeRequestID != nil else { Check.fail("Menu did not recall the link") }
         let w = await visibleChooser()
@@ -302,14 +305,20 @@ final class Host {
         let keys: [UInt16] = [18,19,20,21,23,22,26,28,25,29]
         guard let i = rows.firstIndex(where: { $0.browser.bundleIdentifier == Check.chromeID }), i < keys.count,
               !chrome.isTerminated && Check.front?.bundleIdentifier == Check.sourceID else { Check.fail("Chrome missing or source lost before selection") }
+        Check.shot("02-recalled-chooser")
+        guard panel === w, Check.front?.bundleIdentifier == Check.sourceID, !chrome.isTerminated else {
+            Check.fail("Lost the source or key chooser before selecting Private")
+        }
+        Check.log("::notice title=Private selection::Shift+\((i+1)%10) browser=\(rows[i].browser.bundleIdentifier)")
         let start = Check.now
         press(w, keys[i], String((i + 1) % 10), shift: true)
         let inFront = await Check.wait(12) { Check.front?.processIdentifier == chrome.processIdentifier && chrome.isActive }
         let ms = Int(1000 * (Check.now - start))
-        Check.log("warmChromeFront=\(inFront) deltaMs=\(ms) pid=\(chrome.processIdentifier)")
+        Check.log("::notice title=Chrome foreground::warmChromeFront=\(inFront) deltaMs=\(ms) pid=\(chrome.processIdentifier)")
         let received = await Check.wait(10) { Check.has("private-focused") && self.router.activeRequestID == nil }
         await Check.pause(800)
         Check.shot("03-chrome")
+        Check.log("::notice title=After selection::isolatedPageFocused=\(Check.has("private-focused")) routerFinished=\(router.activeRequestID == nil) chooserClosed=\(!w.isVisible)")
         guard received, inFront, !chrome.isTerminated, chrome.isActive,
               Check.front?.processIdentifier == chrome.processIdentifier, !w.isVisible else {
             Check.fail("Chrome foreground, isolated focused page or router completion missing")

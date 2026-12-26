@@ -15,6 +15,16 @@ work = temp / suite
 out = work / 'evidence'
 chrome = pathlib.Path('/Applications/Google Chrome.app')
 children = []
+started = time.monotonic()
+
+
+def stage(message):
+    print(f'::notice title=Chrome check::+{time.monotonic()-started:.1f}s {message}', flush=True)
+
+
+def capture(name):
+    subprocess.run(['/usr/sbin/screencapture', '-x', '-m', '-t', 'png', str(out / f'{name}.png')],
+                   timeout=8, check=False)
 
 
 def build():
@@ -66,6 +76,7 @@ def wait_for(name, seconds):
 class Page(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path in ('/normal', '/private'):
+            stage(f'Page requested: {self.path}')
             normal = self.path == '/normal'
             label = 'Regular window' if normal else 'Recalled link'
             code = """
@@ -96,6 +107,7 @@ class Page(http.server.BaseHTTPRequestHandler):
             if regular != (self.path == '/normal-ready') or 'Chrome/' not in self.headers['User-Agent']:
                 self.send_error(400)
                 return
+            stage(f'Page focused: {self.path} regularCookie={regular}')
             (out / self.path[1:]).write_text(f'Chrome=true normalCookie={regular} focused=true')
             data = b'ok'
         else:
@@ -109,22 +121,36 @@ class Page(http.server.BaseHTTPRequestHandler):
         self.wfile.write(data)
 
 
+def warm_chrome():
+    version = plistlib.loads((chrome / 'Contents/Info.plist').read_bytes())['CFBundleShortVersionString']
+    server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Page)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    url = f'http://127.0.0.1:{server.server_port}'
+    (out / 'link').write_text(url + '/private')
+    # Use the normal profile, so the production --incognito invocation reaches this process.
+    # Keep Chrome off the log pipe and bound the wait from process creation, including startup.
+    with (out / 'chrome-start.log').open('wb') as log:
+        browser = subprocess.Popen([str(chrome / 'Contents/MacOS/Google Chrome'),
+                                    '--no-first-run', '--no-default-browser-check', '--new-window', url + '/normal'],
+                                   stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+    children.append(browser)
+    (out / 'warm-pid').write_text(str(browser.pid))
+    stage(f'Chrome {version} launched PID={browser.pid}, waiting for the regular page')
+    wait_for('normal-ready', 60)
+    capture('01-regular')
+    stage('Regular page ready; starting Eligo')
+
+
 def run():
     out.mkdir(parents=True)
     print('case:', suite, 'OS:', subprocess.check_output(['sw_vers', '-productVersion'], text=True).strip(), flush=True)
     host, source = bundle('Eligo'), bundle('Source')
+    if suite == 'chrome':
+        warm_chrome()
     start(host)
     wait_for('ready', 35)
     if suite == 'chrome':
-        print('Chrome version:', plistlib.loads((chrome / 'Contents/Info.plist').read_bytes())['CFBundleShortVersionString'], flush=True)
-        server = http.server.ThreadingHTTPServer(('127.0.0.1', 0), Page)
-        threading.Thread(target=server.serve_forever, daemon=True).start()
-        url = f'http://127.0.0.1:{server.server_port}'
-        (out / 'link').write_text(url + '/private')
-        subprocess.run(['open', '-a', str(chrome), '--args', '--no-first-run',
-                        '--no-default-browser-check', '--new-window', url + '/normal'], check=True)
-        wait_for('normal-ready', 28)
-        time.sleep(.9)
+        stage('Settings open; starting Link Source')
     start(source)
     end = wait_for('complete', 55)
     if end == 'no-fullscreen':
@@ -140,9 +166,11 @@ else:
         run()
     except Exception as error:
         print(f'::error title={suite} incomplete::{error}', flush=True)
+        if suite == 'chrome':
+            capture('failure')
         raise
     finally:
-        for process in children:
+        for process in reversed(children):
             if process.poll() is None:
                 process.terminate()
         for process in children:
