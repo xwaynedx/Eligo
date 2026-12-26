@@ -28,11 +28,6 @@ final class MenuBarDeferredLinkTests: XCTestCase {
         menu.items.filter { $0.representedObject is DeferredID }
     }
 
-    private func popoverText(_ controller: MenuBarController) -> String? {
-        let view = controller.confirmationPopoverForTesting?.contentViewController?.view
-        return view?.subviews.compactMap { $0 as? NSTextField }.first?.stringValue
-    }
-
     func testDeferredRowsAreNewestFirstWithSourceTextTooltipsAndSessionBoundary() throws {
         let router = URLRouter()
         let source = LinkSource.app(AppSender(name: "Slack", bundleIdentifier: "com.tinyspeck.slackmacgap", appURL: nil))
@@ -417,16 +412,31 @@ final class MenuBarDeferredLinkTests: XCTestCase {
         XCTAssertNotNil(menu.item(withTitle: "1 link waiting"))
     }
 
-    func testDeferredFeedbackUsesTheTransientPopoverOnceWithoutTheURL() async throws {
+    func testDeferredFeedbackCannotTakeFocusWhenTheChooserOrdersOut() async throws {
         let router = URLRouter()
         let controller = makeController(router: router, statusItem: NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength))
 
         controller.showDeferredLinkFeedback()
-        XCTAssertNil(controller.confirmationPopoverForTesting, "The click event finishes before feedback is posted")
+        XCTAssertNil(controller.confirmationPanel, "The click event finishes before feedback is posted")
         await nextMainQueueTurn()
 
-        XCTAssertEqual(popoverText(controller), "Link still pending — return to it from the Eligo menu")
-        XCTAssertFalse(popoverText(controller)?.contains("https://") == true)
+        let feedback = try XCTUnwrap(controller.confirmationPanel)
+        let message = try XCTUnwrap(feedback.contentView?.subviews.compactMap { $0 as? NSTextField }.first)
+        XCTAssertEqual(message.stringValue, "Link still pending — return to it from the Eligo menu")
+        XCTAssertFalse(message.stringValue.contains("https://"))
+        XCTAssertTrue(feedback.styleMask.contains(.nonactivatingPanel))
+        XCTAssertFalse(feedback.canBecomeKey)
+        XCTAssertFalse(feedback.canBecomeMain)
+        XCTAssertTrue(feedback.ignoresMouseEvents)
+        XCTAssertFalse(feedback.isKeyWindow)
+
+        let toggle = try XCTUnwrap(controller.menu.item(withTitle: "Always Show Chooser"))
+        controller.menu.performActionForItem(at: controller.menu.index(of: toggle))
+        let replacement = try XCTUnwrap(controller.confirmationPanel)
+        XCTAssertFalse(feedback.isVisible)
+        XCTAssertEqual(replacement.title, "Always Show Chooser is On")
+        XCTAssertFalse(replacement.canBecomeKey)
+        XCTAssertFalse(replacement.canBecomeMain)
     }
 
     func testDeferredCopySwitchesLanguage() throws {

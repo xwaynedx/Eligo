@@ -31,7 +31,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private var settingsCancellable: AnyCancellable?
     private var languageCancellable: AnyCancellable?
     private var updateCheckerCancellables: Set<AnyCancellable> = []
-    private var confirmationPopover: NSPopover?
+    private(set) var confirmationPanel: NSPanel?
 
     init(
         onOpenSettings: @escaping () -> Void,
@@ -406,44 +406,16 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
     private func showTransientConfirmation(_ text: String) {
         guard let button = statusItem.button else { return }
-        confirmationPopover?.close()
+        confirmationPanel?.orderOut(nil)
+        let panel = MenuFeedbackPanel(text: text, anchor: button)
+        confirmationPanel = panel
+        panel.orderFrontRegardless()
 
-        let message = NSTextField(labelWithString: text)
-        message.font = .systemFont(ofSize: 12, weight: .medium)
-        message.textColor = .labelColor
-        message.lineBreakMode = .byWordWrapping
-        message.maximumNumberOfLines = 2
-        message.preferredMaxLayoutWidth = 206
-        message.translatesAutoresizingMaskIntoConstraints = false
-
-        let contentSize = NSSize(width: 230, height: max(38, message.fittingSize.height + 14))
-        let contentView = NSView(frame: NSRect(origin: .zero, size: contentSize))
-        contentView.addSubview(message)
-        NSLayoutConstraint.activate([
-            message.leadingAnchor.constraint(equalTo: contentView.leadingAnchor, constant: 12),
-            message.trailingAnchor.constraint(equalTo: contentView.trailingAnchor, constant: -12),
-            message.centerYAnchor.constraint(equalTo: contentView.centerYAnchor)
-        ])
-
-        let popover = NSPopover()
-        popover.behavior = .transient
-        popover.contentSize = contentView.frame.size
-        popover.contentViewController = NSViewController()
-        popover.contentViewController?.view = contentView
-        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
-        confirmationPopover = popover
-
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { [weak self, weak popover] in
-            guard let self, self.confirmationPopover === popover else { return }
-            popover?.close()
-            self.confirmationPopover = nil
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { [weak self, weak panel] in
+            guard let self, let panel, self.confirmationPanel === panel else { return }
+            panel.orderOut(nil)
+            self.confirmationPanel = nil
         }
-    }
-
-    /// Test-only access to the transient confirmation popover, so tests can
-    /// verify the result line shown after a manual update check.
-    var confirmationPopoverForTesting: NSPopover? {
-        confirmationPopover
     }
 
     private func updateLocalizedMenuTitles(for language: AppLanguage) {
@@ -460,6 +432,47 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         )
         refreshUpdateMenuItems(for: language)
         updatePendingItems(in: menu, language: language)
+    }
+}
+
+/// Even an inactive app's popover can receive keys while the chooser is closing.
+private final class MenuFeedbackPanel: LinkPanel {
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+
+    init(text: String, anchor: NSStatusBarButton) {
+        let message = NSTextField(labelWithString: text)
+        message.font = .systemFont(ofSize: 12, weight: .medium)
+        message.textColor = .labelColor
+        message.lineBreakMode = .byWordWrapping
+        message.maximumNumberOfLines = 2
+        message.preferredMaxLayoutWidth = 206
+        message.translatesAutoresizingMaskIntoConstraints = false
+
+        let contentSize = NSSize(width: 230, height: max(38, message.fittingSize.height + 14))
+        let rect = NSRect(origin: .zero, size: contentSize)
+        super.init(contentRect: rect)
+        title = text
+        ignoresMouseEvents = true
+        let background = NSVisualEffectView(frame: rect)
+        background.material = .popover
+        background.state = .active
+        background.wantsLayer = true
+        background.layer?.cornerRadius = 14
+        background.layer?.masksToBounds = true
+        background.addSubview(message)
+        NSLayoutConstraint.activate([
+            message.leadingAnchor.constraint(equalTo: background.leadingAnchor, constant: 12),
+            message.trailingAnchor.constraint(equalTo: background.trailingAnchor, constant: -12),
+            message.centerYAnchor.constraint(equalTo: background.centerYAnchor)
+        ])
+        contentView = background
+        if let screen = anchor.window?.screen ?? NSScreen.main {
+            let visible = screen.visibleFrame
+            let center = anchor.window?.convertToScreen(anchor.convert(anchor.bounds, to: nil)).midX ?? visible.midX
+            let x = min(max(center - contentSize.width / 2, visible.minX + 8), visible.maxX - contentSize.width - 8)
+            setFrameOrigin(NSPoint(x: x, y: visible.maxY - contentSize.height - 6))
+        }
     }
 }
 

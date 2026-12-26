@@ -4,9 +4,21 @@ import AppKit
 /// Leave those roles vacant while handing the keyboard to another application.
 final class EligoWindow: NSWindow {
     weak var panelFocus: LinkPanelFocusController?
+    private static var suppressingPromotion = false
 
-    override var canBecomeKey: Bool { panelFocus?.isHandingOff != true && super.canBecomeKey }
-    override var canBecomeMain: Bool { panelFocus?.isHandingOff != true && super.canBecomeMain }
+    // AppKit can select Settings synchronously even after another app is frontmost.
+    // Limit the exclusion to ordering out the panel so a click on Settings still works.
+    static func orderOutWithoutPromotion(_ panel: NSPanel) {
+        let previous = suppressingPromotion
+        suppressingPromotion = true
+        defer { suppressingPromotion = previous }
+        panel.parent?.removeChildWindow(panel)
+        panel.orderOut(nil)
+    }
+
+    private var acceptsFocus: Bool { !Self.suppressingPromotion && panelFocus?.isHandingOff != true }
+    override var canBecomeKey: Bool { acceptsFocus && super.canBecomeKey }
+    override var canBecomeMain: Bool { acceptsFocus && super.canBecomeMain }
 }
 
 @MainActor

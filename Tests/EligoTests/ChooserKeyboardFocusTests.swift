@@ -450,22 +450,20 @@ final class ChooserKeyboardFocusTests: XCTestCase {
                           "此用例需要运行 AppKit 事件循环且可激活的应用宿主")
         let board = NSPasteboard(name: .init("EligoTests.Reopen.\(UUID())"))
         defer { board.releaseGlobally() }
-        let settings = NSWindow(contentRect: NSRect(x: 100, y: 100, width: 320, height: 240),
-                                styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        let settings = EligoWindow(contentRect: NSRect(x: 100, y: 100, width: 320, height: 240),
+                                   styleMask: [.titled, .closable], backing: .buffered, defer: false)
         settings.isReleasedWhenClosed = false
         defer { settings.close() }
+        let mouse = ChooserMouseEventSource()
         let controller = ChooserWindowController(appLanguageStore: makeEnglishAppLanguageStore(),
-            mouseEvents: ChooserMouseEventSource().events, pasteboard: board)
+            mouseEvents: mouse.events, now: { mouse.now }, pasteboard: board)
         var completed: [OpenDestinationID?] = []
         func present(_ browsers: [Browser]) throws -> (panel: NSPanel, view: ChooserView) {
-            settings.makeKeyAndOrderFront(nil)
             controller.present(
                 link: IncomingLink(url: URL(string: "https://example.com/reopen")!),
                 destinations: DestinationCatalog(enabledBrowsers: browsers).destinations,
                 recentBrowserID: browsers.last?.id
             ) { completed.append($0?.id) }
-            let panel = try XCTUnwrap(app.windows.compactMap { $0 as? NSPanel }.first { $0.delegate === controller })
-            let view = try XCTUnwrap(browserChooserView(in: panel.contentView))
             let deadline = Date(timeIntervalSinceNow: 3)
             while !controller.isInFront && Date() < deadline {
                 if let event = app.nextEvent(matching: .any, until: Date(timeIntervalSinceNow: 0.02),
@@ -474,6 +472,8 @@ final class ChooserKeyboardFocusTests: XCTestCase {
                 }
             }
             XCTAssertTrue(controller.isInFront)
+            let panel = try XCTUnwrap(app.windows.compactMap { $0 as? NSPanel }.first { $0.delegate === controller })
+            let view = try XCTUnwrap(browserChooserView(in: panel.contentView))
             XCTAssertTrue(panel.styleMask.contains(.nonactivatingPanel))
             XCTAssertTrue(panel.isOnActiveSpace)
             XCTAssertTrue(panel.occlusionState.contains(.visible))
@@ -486,6 +486,7 @@ final class ChooserKeyboardFocusTests: XCTestCase {
         }
 
         let browsers = (0..<30).map { makeBrowser(name: "Browser \($0)", bundleIdentifier: "test.reopen.\($0)") }
+        settings.makeKeyAndOrderFront(nil)
         let first = try present(browsers)
         defer { first.view.onCancel?() }
         let lastRow = try XCTUnwrap(browserChooserRows(in: first.view).last)
@@ -495,6 +496,7 @@ final class ChooserKeyboardFocusTests: XCTestCase {
         XCTAssertEqual(completed, [nil])
         XCTAssertFalse(first.panel.isVisible)
 
+        settings.makeKeyAndOrderFront(nil)
         let reopened = try present([browsers[29], browsers[0]])
         defer { reopened.view.onCancel?() }
         XCTAssertFalse(reopened.panel === first.panel)
@@ -509,6 +511,22 @@ final class ChooserKeyboardFocusTests: XCTestCase {
         sendTab(to: reopened.panel)
         XCTAssertEqual((reopened.panel.firstResponder as? NSView)?.accessibilityIdentifier(), "chooser.copyLink")
         XCTAssertEqual(completed, [nil])
+
+        // Only a running AppKit host can report the successor's occlusion and key window.
+        let title = try XCTUnwrap((reopened.panel.firstResponder as? NSView)?.superview as? URLTitleView)
+        title.expandButton.performClick(nil)
+        XCTAssertTrue(reopened.panel.childWindows?.first?.isKeyWindow == true)
+        try XCTUnwrap(mouse.globalHandlers.last)(mouse.click())
+        XCTAssertFalse(settings.isKeyWindow)
+        XCTAssertFalse(settings.isMainWindow)
+        XCTAssertEqual(completed, [nil, nil])
+
+        let next = try present([browsers[0]])
+        defer { next.view.onCancel?() }
+        XCTAssertTrue(LinkPanel.isOnScreen(next.panel))
+        next.panel.sendEvent(chooserKeyEvent(keyCode: 18, characters: "1", windowNumber: next.panel.windowNumber))
+        XCTAssertEqual(completed, [nil, nil, OpenDestinationID(browserID: browsers[0].id, mode: .normal)])
+        XCTAssertTrue(settings.canBecomeKey)
     }
 
     func testTabFocusRevealsOffscreenNormalRowAndArrowNavigationResumesSelection() throws {

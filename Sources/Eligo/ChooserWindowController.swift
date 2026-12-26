@@ -35,6 +35,8 @@ final class ChooserWindowController: NSObject, NSWindowDelegate {
     private let onDeferLink: @MainActor (IncomingLink) -> Void
     private var clickMonitor: ChooserClickMonitor?
     private var panel: ChooserPanel?
+    private var isFadingOut = false
+    private var pendingDisplay: (() -> Void)?
     private var currentChooserView: ChooserView?
     private weak var currentRecoveryView: ChooserRecoveryView?
     private var selectionCompletion: ((OpenDestination?) -> Void)?
@@ -83,7 +85,7 @@ final class ChooserWindowController: NSObject, NSWindowDelegate {
     }
 
     func bringToFront() {
-        guard let panel else { return }
+        guard let panel, pendingDisplay == nil else { return }
         if !isPanelVisible(panel), let size = currentChooserView?.preferredSize ?? currentRecoveryView?.fittingSize {
             panel.dismissHelp()
             fitAndPosition(panel, preferredSize: size)
@@ -256,7 +258,10 @@ final class ChooserWindowController: NSObject, NSWindowDelegate {
     private func tearDownPanel(cause: LinkPanelDismissal) -> ChooserPanel? {
         onWillDismiss(cause)
         clickMonitor = nil
+        pendingDisplay = nil
         panel?.dismissHelp()
+        // Closing a key preview can otherwise promote its disappearing parent.
+        if cause == .outsideClick { panel?.ignoresMouseEvents = true }
         if let chooserView = currentChooserView {
             chooserView.closeURLPreview()
             chooserView.onSelect = nil
@@ -280,13 +285,19 @@ final class ChooserWindowController: NSObject, NSWindowDelegate {
     }
 
     private func fadeOutAndOrderOut(_ panel: NSPanel) {
-        panel.ignoresMouseEvents = true
+        guard panel.isVisible else { return }
+        isFadingOut = true
         NSAnimationContext.runAnimationGroup({ context in
             context.duration = 0.12
             panel.animator().alphaValue = 0
-        }, completionHandler: {
+        }, completionHandler: { [weak self] in
             MainActor.assumeIsolated {
-                panel.orderOut(nil)
+                EligoWindow.orderOutWithoutPromotion(panel)
+                guard let self else { return }
+                self.isFadingOut = false
+                let display = self.pendingDisplay
+                self.pendingDisplay = nil
+                display?()
             }
         })
     }
@@ -318,6 +329,18 @@ final class ChooserWindowController: NSObject, NSWindowDelegate {
         panel.initialFirstResponder = contentView
         isCompleting = false
 
+        // Routing advances synchronously. Displaying its successor during the
+        // outside click lets the other app's activation take the new panel's keys.
+        if isFadingOut {
+            pendingDisplay = { [weak self] in
+                self?.display(panel, contentView: contentView, preservingFocusOf: browser)
+            }
+        } else {
+            display(panel, contentView: contentView, preservingFocusOf: browser)
+        }
+    }
+
+    private func display(_ panel: ChooserPanel, contentView: NSView, preservingFocusOf browser: Browser?) {
         clickMonitor = ChooserClickMonitor(panel: panel, events: mouseEvents, startedAt: now(), isStatusItemClick: isStatusItemClick) { [weak self, weak panel] in
             guard let self, let panel, self.panel === panel else { return }
             self.cancelCurrentPresentation(.outsideClick)
@@ -544,9 +567,8 @@ private final class ChooserPanel: LinkPanel {
     var keyHandler: ((NSEvent) -> Bool)?
     var flagsChangedHandler: ((NSEvent) -> Bool)?
 
-    override var canBecomeMain: Bool {
-        true
-    }
+    override var canBecomeKey: Bool { !ignoresMouseEvents }
+    override var canBecomeMain: Bool { !ignoresMouseEvents }
 
     override func sendEvent(_ event: NSEvent) {
         switch event.type {
