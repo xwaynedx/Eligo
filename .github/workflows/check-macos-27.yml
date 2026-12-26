@@ -16,13 +16,13 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
         with:
-          fetch-depth: 3
+          fetch-depth: 4
           persist-credentials: false
       - name: Check main baseline and build the two app hosts
         run: |
           mkdir -p "$RUNNER_TEMP/mac27"
           exec > >(tee "$RUNNER_TEMP/mac27/build.log") 2>&1
-          git log -3 --oneline
+          git log -4 --oneline
           base=8cbab1a5e89731e3ea494b1e50121e221f1f77c0
           git merge-base --is-ancestor "$base" HEAD
           git diff --exit-code "$base" HEAD -- Sources Resources Package.swift
@@ -31,6 +31,24 @@ jobs:
           [[ "$(sw_vers -productVersion)" == 27.* ]]
           xcodebuild -version
           python3 .github/mac27/check.py build
+      - name: Install signed stable Chrome on the disposable GitHub runner
+        timeout-minutes: 4
+        run: |
+          [[ "$GITHUB_ACTIONS" == true && "$RUNNER_ENVIRONMENT" == github-hosted ]]
+          exec > >(tee "$RUNNER_TEMP/mac27/install.log") 2>&1
+          app="/Applications/Google Chrome.app"
+          pkg="$RUNNER_TEMP/GoogleChrome.pkg"
+          echo "Image Chrome: $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")"
+          curl --proto '=https' --proto-redir '=https' -fsSL --max-time 120 \
+            https://dl.google.com/chrome/mac/universal/stable/gcem/GoogleChrome.pkg -o "$pkg"
+          pkgutil --check-signature "$pkg" | tee "$RUNNER_TEMP/chrome-signature.txt"
+          grep -F 'Developer ID Installer: Google LLC (EQHXZ8M8AV)' "$RUNNER_TEMP/chrome-signature.txt"
+          spctl --assess --type install --verbose=2 "$pkg"
+          # Keep the image's Homebrew copy separate from the fresh installation.
+          sudo -n mv "$app" "$RUNNER_TEMP/Chrome.homebrew"
+          sudo -n /usr/sbin/installer -pkg "$pkg" -target /
+          codesign --verify --strict -R='anchor apple generic and identifier "com.google.Chrome" and certificate leaf[subject.OU] = "EQHXZ8M8AV"' "$app"
+          echo "::notice title=Chrome package::Google Chrome $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")"
       - name: Recall a deferred link via the menu and choose Private in warm Chrome
         timeout-minutes: 4
         run: python3 -u .github/mac27/check.py chrome 2>&1 | tee "$RUNNER_TEMP/mac27/chrome.log"
@@ -39,7 +57,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
-          name: macOS-27-Chrome-8cbab1a
+          name: macOS-27-Chrome-PKG-8cbab1a
           path: |
             ${{ runner.temp }}/mac27/*.log
             ${{ runner.temp }}/mac27/*/evidence/

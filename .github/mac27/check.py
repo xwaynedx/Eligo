@@ -127,15 +127,14 @@ def warm_chrome():
     threading.Thread(target=server.serve_forever, daemon=True).start()
     url = f'http://127.0.0.1:{server.server_port}'
     (out / 'link').write_text(url + '/private')
-    # Use the normal profile, so the production --incognito invocation reaches this process.
-    # Keep Chrome off the log pipe and bound the wait from process creation, including startup.
+    # Exercise Launch Services before measuring recall. Running the binary directly
+    # can defer a first-open dialog until Eligo makes the private request.
+    stage(f'Starting Chrome {version} via Launch Services, before recall')
     with (out / 'chrome-start.log').open('wb') as log:
-        browser = subprocess.Popen([str(chrome / 'Contents/MacOS/Google Chrome'),
-                                    '--no-first-run', '--no-default-browser-check', '--new-window', url + '/normal'],
-                                   stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
-    children.append(browser)
-    (out / 'warm-pid').write_text(str(browser.pid))
-    stage(f'Chrome {version} launched PID={browser.pid}, waiting for the regular page')
+        subprocess.run(['/usr/bin/open', '-n', '-a', str(chrome), '--args', '--no-first-run',
+                        '--no-default-browser-check', '--new-window', url + '/normal'],
+                       stdin=subprocess.DEVNULL, stdout=log, stderr=log, timeout=40, check=True)
+    stage('Launch Services returned; waiting for the focused regular page')
     wait_for('normal-ready', 60)
     capture('01-regular')
     stage('Regular page ready; starting Eligo')

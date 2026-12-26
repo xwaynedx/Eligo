@@ -327,6 +327,17 @@ final class Host {
     }
 }
 
+// Capture Chrome's own PID before Eligo takes focus. The open tool has already exited.
+if Bundle.main.bundleIdentifier != Check.sourceID && !Check.full {
+    guard let chrome = Check.front, chrome.bundleIdentifier == Check.chromeID,
+          chrome.bundleURL?.standardizedFileURL.path == "/Applications/Google Chrome.app",
+          chrome.isFinishedLaunching, Check.has("normal-ready") else {
+        Check.fail("The installed Chrome was not frontmost after opening the regular page")
+    }
+    Check.mark("warm-pid", String(chrome.processIdentifier))
+    Check.log("::notice title=Regular Chrome ready::pid=\(chrome.processIdentifier) front=true")
+}
+
 let app = NSApplication.shared
 if Bundle.main.bundleIdentifier == Check.sourceID {
     app.setActivationPolicy(.regular)
