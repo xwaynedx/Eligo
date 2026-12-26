@@ -1,0 +1,68 @@
+name: macOS 27 chooser and warm Chrome
+on:
+  push:
+    branches: [verify-macos-27-8cbab1a]
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    runs-on: xcode-27
+    timeout-minutes: 12
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Check main baseline and build the two app hosts
+        id: build
+        run: |
+          mkdir -p "$RUNNER_TEMP/mac27"
+          exec > >(tee "$RUNNER_TEMP/mac27/build.log") 2>&1
+          git log -2 --oneline
+          [[ "$(git rev-parse HEAD^)" == 8cbab1a* ]]
+          git diff --exit-code HEAD^ HEAD -- Sources Resources Package.swift
+          sw_vers
+          echo "::notice title=Runtime::macOS $(sw_vers -productVersion) / $(uname -m) / main $(git rev-parse HEAD^)"
+          [[ "$(sw_vers -productVersion)" == 27.* ]]
+          xcodebuild -version
+          python3 .github/mac27/check.py build
+      - name: Verify native full screen, capture chooser and cancel
+        id: fullscreen
+        run: python3 -u .github/mac27/check.py fullscreen 2>&1 | tee "$RUNNER_TEMP/mac27/fullscreen.log"
+      - name: Recall a deferred link via the menu and choose Private in warm Chrome
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        run: python3 -u .github/mac27/check.py chrome 2>&1 | tee "$RUNNER_TEMP/mac27/chrome.log"
+      - name: Keep screenshots and evidence
+        id: evidence
+        if: always()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: macOS-27-8cbab1a
+          path: |
+            ${{ runner.temp }}/mac27/*.log
+            ${{ runner.temp }}/mac27/*/evidence/
+          retention-days: 30
+          if-no-files-found: error
+      - name: Report evidence
+        if: always()
+        env:
+          ARTIFACT_URL: ${{ steps.evidence.outputs.artifact-url }}
+        run: |
+          echo "::notice title=Evidence::$ARTIFACT_URL"
+          echo "[Screenshots and event traces]($ARTIFACT_URL)" >> "$GITHUB_STEP_SUMMARY"
+          if test -f "$RUNNER_TEMP/mac27/fullscreen/evidence/pixels"; then
+            echo "::notice title=Screen samples::$(cat "$RUNNER_TEMP/mac27/fullscreen/evidence/pixels")"
+          fi
+          for case in fullscreen chrome; do
+            for status in complete no-fullscreen failed; do
+              file="$RUNNER_TEMP/mac27/$case/evidence/$status"
+              if test -f "$file"; then
+                echo "- $case ($status) $(cat "$file")" >> "$GITHUB_STEP_SUMMARY"
+              fi
+            done
+          done
