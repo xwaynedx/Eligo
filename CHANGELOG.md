@@ -2,7 +2,7 @@
 
 English | [简体中文](CHANGELOG.zh-CN.md)
 
-## Unreleased
+## 0.3.0 — 2026-12-26
 
 Eligo 0.3.0 is the first version to include a prebuilt Mac app alongside the source code.
 
@@ -15,6 +15,8 @@ Eligo 0.3.0 is the first version to include a prebuilt Mac app alongside the sou
 ### Changes
 
 - Click outside the Browser Chooser or recovery panel to defer a link. Click **Cancel** or press Esc to discard it. If the URL preview is open, Esc closes the preview first.
+- When you defer a link, the menu bar message appears without taking keyboard focus. If another link is queued, you can select a browser by number without clicking the next chooser first.
+- Hovering over a link now shows a read-only preview. Click the link or the arrow next to it to pin the preview and show its Copy and Close buttons.
 - The status menu shows the 10 most recent deferred links and keeps older ones in a submenu. **Clear All Deferred Links…** keeps any links deferred while you confirm. Quitting Eligo clears all deferred links.
 - Once the current request finishes, recall a deferred link to choose its destination, even if a rule matches. If delivery was uncertain, the chooser warns that the link may already have opened.
 - Separate launch delivery from activation: accepted launches stop waiting after 2.5 seconds warm or 5 seconds cold, without resending the link. Failed or uncertain delivery keeps the link in a recovery panel with keyboard navigation, explicit retry, and Copy Link and Open Settings.
