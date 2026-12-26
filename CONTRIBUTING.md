@@ -26,7 +26,7 @@ static checks are configured as a separate Linux CI job; they do not
 replace the macOS build and behavioral tests above.
 
 The AppKit test command requires Xcode and an active desktop session. It runs the
-two foreground tests skipped by the command-line XCTest host, each in a fresh
+three foreground tests skipped by the command-line XCTest host, each in a fresh
 accessory application process using the same test bundle and assertions. A skipped
 hosted test fails this command; the temporary app is unregistered after use.
 Before changing workflows, run `actionlint .github/workflows/ci.yml` (CI uses
