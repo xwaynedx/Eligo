@@ -14,8 +14,10 @@ final class LinkMenuPanel: LinkPanel {
     private var completion: ((Bool) -> Void)?
 
     override var canBecomeKey: Bool { !buttons.isEmpty }
+    override var canBecomeMain: Bool { !buttons.isEmpty }
 
-    init(language: AppLanguageStore, purpose: Purpose) {
+    init(language: AppLanguageStore, purpose: Purpose,
+         isPanelVisible: @escaping @MainActor (NSWindow) -> Bool = LinkPanel.isOnScreen) {
         switch purpose {
         case let .clearDeferredLinks(count, reply):
             completion = reply
@@ -26,6 +28,8 @@ final class LinkMenuPanel: LinkPanel {
             cancel.keyEquivalent = "\u{1b}"
             let clear = NSButton(title: language.text("Clear"), target: nil, action: #selector(confirmClear))
             clear.hasDestructiveAction = true
+            cancel.nextKeyView = clear
+            clear.nextKeyView = cancel
             buttons = [cancel, clear]
         case .queued:
             heading = NSTextField(labelWithString: language.text("Link queued"))
@@ -33,7 +37,7 @@ final class LinkMenuPanel: LinkPanel {
             buttons = []
         }
 
-        super.init(contentRect: .zero)
+        super.init(contentRect: .zero, isPanelVisible: isPanelVisible)
         ignoresMouseEvents = buttons.isEmpty
         title = heading.stringValue
         heading.font = .systemFont(ofSize: 14, weight: .semibold)
@@ -86,7 +90,11 @@ final class LinkMenuPanel: LinkPanel {
         super.sendEvent(event)
     }
 
-    @objc private func cancelClear() { finish(false) }
+    override func performKeyEquivalent(with event: NSEvent) -> Bool {
+        Self.isEditShortcut(event) || super.performKeyEquivalent(with: event)
+    }
+
+    @objc func cancelClear() { finish(false) }
     @objc private func confirmClear() { finish(true) }
 
     private func finish(_ confirmed: Bool) {

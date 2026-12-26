@@ -513,6 +513,13 @@ class LinkPanel: NSPanel {
         (contentView as? RoundedClipView)?.dismissHelp()
     }
 
+    // Keep untargeted Edit menu shortcuts out of the Settings field editor.
+    static func isEditShortcut(_ event: NSEvent) -> Bool {
+        guard event.modifierFlags.contains(.command),
+              let key = event.charactersIgnoringModifiers?.lowercased() else { return false }
+        return ["x", "c", "v", "a"].contains(key)
+    }
+
     // A panel can still own the keyboard while it is off the current Space.
     // Filter before AppKit dispatches to a focused row, button or default action.
     override func sendEvent(_ event: NSEvent) {
@@ -563,12 +570,7 @@ private final class ChooserPanel: LinkPanel {
             guard isVisibleForInput else { return true }
             if keyHandler?(event) == true { return true }
         }
-        // Do not let untargeted Edit menu shortcuts reach a Settings field editor.
-        if event.modifierFlags.contains(.command),
-           let key = event.charactersIgnoringModifiers?.lowercased(), ["x", "c", "v", "a"].contains(key) {
-            return true
-        }
-        return super.performKeyEquivalent(with: event)
+        return Self.isEditShortcut(event) || super.performKeyEquivalent(with: event)
     }
 
     override func flagsChanged(with event: NSEvent) {

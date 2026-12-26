@@ -101,6 +101,7 @@ final class MenuBarDeferredLinkTests: XCTestCase {
         let language = makeEnglishAppLanguageStore()
         let notice = LinkMenuPanel(language: language, purpose: .queued)
         XCTAssertFalse(notice.canBecomeKey)
+        XCTAssertFalse(notice.canBecomeMain)
         XCTAssertTrue(notice.ignoresMouseEvents)
         XCTAssertTrue(notice.styleMask.contains(.nonactivatingPanel))
         XCTAssertTrue(notice.collectionBehavior.contains([.canJoinAllSpaces, .fullScreenAuxiliary]))
@@ -129,6 +130,59 @@ final class MenuBarDeferredLinkTests: XCTestCase {
         XCTAssertEqual(decisions, [false])
         panel.buttons[1].performClick(nil)
         XCTAssertEqual(decisions, [false])
+    }
+
+    func testClearPanelCyclesBetweenButtonsAndStopsEditShortcuts() {
+        _ = NSApplication.shared
+        let panel = LinkMenuPanel(language: makeEnglishAppLanguageStore(), purpose: .clearDeferredLinks(count: 1) { _ in
+            XCTFail("An edit shortcut must not answer the confirmation")
+        }, isPanelVisible: { _ in true })
+        XCTAssertTrue(panel.canBecomeMain)
+        XCTAssertTrue(panel.initialFirstResponder === panel.buttons[0])
+        XCTAssertTrue(panel.buttons[0].nextKeyView === panel.buttons[1])
+        XCTAssertTrue(panel.buttons[1].nextKeyView === panel.buttons[0])
+        for (code, character) in [(UInt16(7), "x"), (8, "c"), (9, "v"), (0, "a")] {
+            let event = chooserKeyEvent(keyCode: code, characters: character, modifiers: .command,
+                                        windowNumber: panel.windowNumber)
+            XCTAssertTrue(panel.performKeyEquivalent(with: event))
+        }
+    }
+
+    func testClearAgainAfterRecallUsesOnlyTheNewSnapshot() throws {
+        let router = URLRouter()
+        router.setHandler { $0.finish() }
+        let link = IncomingLink(url: URL(string: "https://example.com/repeated")!)
+        router.deferLink(link)
+        router.deferLink(link)
+        var prompts: [LinkMenuPanel] = []
+        let controller = makeController(router: router) { prompts.append($0) }
+        let menu = controller.menu
+        func requestClear() throws -> LinkMenuPanel {
+            let item = try XCTUnwrap(menu.item(withTitle: "Clear All Deferred Links…"))
+            menu.performActionForItem(at: menu.index(of: item))
+            return try XCTUnwrap(prompts.last)
+        }
+        let original = try requestClear()
+        for _ in 0..<2 {
+            let item = try XCTUnwrap(deferredItems(in: menu).first)
+            menu.performActionForItem(at: menu.index(of: item))
+        }
+        XCTAssertTrue(router.deferredLinkStore.items.isEmpty)
+        XCTAssertFalse(controller.isMenuInteraction(in: original, at: .zero))
+
+        let first = router.deferLink(link)
+        let refreshed = try requestClear()
+        XCTAssertEqual(refreshed.heading.stringValue, "Clear 1 deferred link?")
+        original.buttons[1].performClick(nil)
+        XCTAssertTrue(controller.isMenuInteraction(in: refreshed, at: .zero))
+        let second = router.deferLink(link)
+        let latest = try requestClear()
+        XCTAssertEqual(latest.heading.stringValue, "Clear 2 deferred links?")
+        refreshed.buttons[1].performClick(nil)
+        XCTAssertEqual(router.deferredLinkStore.items, [second, first])
+        let later = router.deferLink(link)
+        latest.buttons[1].performClick(nil)
+        XCTAssertEqual(router.deferredLinkStore.items, [later])
     }
 
     func testClearRequiresConfirmationAndOnlyRemovesTheDisplayedDeferredLinks() throws {
