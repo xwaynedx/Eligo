@@ -80,6 +80,7 @@ final class ChooserURLCopyTests: XCTestCase {
             let copied = AppLanguageStore.localizedText("Link copied", for: language)
             let ready = AppLanguageStore.localizedText("Copy Full Link", for: language)
             let previewCopy = try XCTUnwrap(content.subviews.compactMap { $0 as? NSButton }.first { $0.title == copied })
+            XCTAssertFalse(previewCopy.isHidden, "Option previews keep their controls")
             let frame = previewCopy.frame
             let firstTimer = try XCTUnwrap(title.copyFeedbackTimer)
             firstTimer.fire()
@@ -338,7 +339,7 @@ final class ChooserURLCopyTests: XCTestCase {
             let urlPoint = NSPoint(x: label.frame.midX, y: label.frame.midY)
             func event(_ type: NSEvent.EventType, at point: NSPoint) throws -> NSEvent {
                 window.pointerLocation = title.convert(point, to: nil)
-                if type == .mouseMoved {
+                if type == .mouseMoved || type == .leftMouseDown {
                     return try XCTUnwrap(NSEvent.mouseEvent(
                         with: type, location: window.pointerLocation, modifierFlags: [],
                         timestamp: 0, windowNumber: window.windowNumber, context: nil,
@@ -370,10 +371,18 @@ final class ChooserURLCopyTests: XCTestCase {
             // Both trajectories return to URL via mouseMoved, never a synthetic exit/re-entry.
             title.mouseMoved(with: try event(.mouseMoved, at: urlPoint))
             _ = view.handleFlagsChanged(chooserKeyEvent(keyCode: 56, characters: "", modifiers: .shift))
-            let deadline = ContinuousClock.now.advanced(by: .seconds(2))
-            while window.childWindows?.isEmpty ?? true, ContinuousClock.now < deadline {
-                try await Task.sleep(for: .milliseconds(20))
+            func waitForPreview() async throws -> NSWindow {
+                let deadline = ContinuousClock.now.advanced(by: .seconds(2))
+                while window.childWindows?.isEmpty ?? true, ContinuousClock.now < deadline {
+                    try await Task.sleep(for: .milliseconds(20))
+                }
+                return try XCTUnwrap(window.childWindows?.first)
             }
+            let preview = try await waitForPreview()
+            let controls = try XCTUnwrap(preview.contentView).subviews.compactMap { $0 as? NSButton }
+            XCTAssertEqual(controls.count, 2)
+            XCTAssertTrue(controls.allSatisfy(\.isHidden))
+            XCTAssertTrue(preview.ignoresMouseEvents)
             view.layoutSubtreeIfNeeded()
             XCTAssertEqual(try previewText(in: window).string, url.absoluteString)
             _ = view.handleFlagsChanged(chooserKeyEvent(keyCode: 56, characters: ""))
@@ -391,6 +400,18 @@ final class ChooserURLCopyTests: XCTestCase {
             view.layoutSubtreeIfNeeded()
             XCTAssertEqual(label.stringValue, view.displayURL)
             XCTAssertEqual(button.frame, compactFrame)
+
+            title.mouseEntered(with: try event(.mouseEntered, at: urlPoint))
+            let hovered = try await waitForPreview()
+            if entersCopyFirst {
+                try XCTUnwrap(title as? URLTitleView).expandButton.performClick(nil)
+            } else {
+                title.mouseDown(with: try event(.leftMouseDown, at: urlPoint))
+            }
+            XCTAssertTrue(window.childWindows?.first === hovered)
+            XCTAssertFalse(hovered.ignoresMouseEvents)
+            let pinnedControls = try XCTUnwrap(hovered.contentView).subviews.compactMap { $0 as? NSButton }
+            XCTAssertEqual(pinnedControls.filter { !$0.isHidden }.count, 2)
         }
     }
 

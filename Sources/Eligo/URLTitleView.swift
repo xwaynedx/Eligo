@@ -162,7 +162,11 @@ final class URLTitleView: NSView {
     private func showPreview(pinned: Bool) {
         guard let parent = window else { return }
         isPinned = isPinned || pinned
-        if preview == nil {
+        // A hover preview must let the first click reach the browser rows underneath.
+        let interactive = isPinned || optionHeld
+        if let preview {
+            preview.setInteractive(interactive)
+        } else {
             let panel = URLPreviewPanel(fullURL: fullURL, language: language, copied: copied,
                 onCopy: { [weak self] in self?.copyFullURL() },
                 onClose: { [weak self] in _ = self?.dismissPreview() },
@@ -182,6 +186,7 @@ final class URLTitleView: NSView {
                 y: placeBelow ? available.minY + below - size.height : available.maxY - above
             ))
             panel.level = parent.level
+            panel.setInteractive(interactive)
             parent.addChildWindow(panel, ordered: .above)
             preview = panel
             panel.orderFront(nil)
@@ -202,12 +207,11 @@ final class URLTitleView: NSView {
         let wasKey = preview.isKeyWindow
         self.preview = nil
         isPinned = false
-        preview.parent?.removeChildWindow(preview)
-        preview.orderOut(nil)
+        EligoWindow.orderOutWithoutPromotion(preview)
         expandButton.setAccessibilityValue(nil)
-        if wasKey {
-            window?.makeKey()
-            window?.makeFirstResponder(expandButton)
+        if wasKey, let window, window.canBecomeKey {
+            window.makeKey()
+            window.makeFirstResponder(expandButton)
         }
         return true
     }
@@ -253,6 +257,8 @@ private final class URLPreviewPanel: LinkPanel {
     private let onClose: () -> Void
     private let onOptionChanged: (Bool) -> Void
     private let copy = NSButton()
+    private let closeButton = NSButton(image: NSImage(systemSymbolName: "xmark", accessibilityDescription: nil)!,
+                                       target: nil, action: #selector(closePreview))
     private let language: AppLanguage
 
     init(fullURL: String, language: AppLanguage, copied: Bool, onCopy: @escaping () -> Void,
@@ -281,10 +287,9 @@ private final class URLPreviewPanel: LinkPanel {
         let otherWidth = copy.intrinsicContentSize.width
         updateCopyFeedback(copied: copied)
         copy.widthAnchor.constraint(equalToConstant: max(otherWidth, copy.intrinsicContentSize.width)).isActive = true
-        let close = NSButton(image: NSImage(systemSymbolName: "xmark", accessibilityDescription: nil)!,
-                             target: self, action: #selector(closePreview))
-        close.isBordered = false
-        close.setAccessibilityLabel(AppLanguageStore.localizedText("Close", for: language))
+        closeButton.target = self
+        closeButton.isBordered = false
+        closeButton.setAccessibilityLabel(AppLanguageStore.localizedText("Close", for: language))
         let scroll = NSScrollView()
         scroll.drawsBackground = false
         scroll.hasVerticalScroller = true
@@ -311,17 +316,17 @@ private final class URLPreviewPanel: LinkPanel {
         text.setAccessibilityIdentifier("chooser.fullLinkText")
         text.setAccessibilityLabel(AppLanguageStore.localizedText("Full Link", for: language))
         scroll.documentView = text
-        for view in [heading, copy, close, scroll] as [NSView] {
+        for view in [heading, copy, closeButton, scroll] as [NSView] {
             view.translatesAutoresizingMaskIntoConstraints = false
             content.addSubview(view)
         }
         NSLayoutConstraint.activate([
             heading.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 14),
             heading.topAnchor.constraint(equalTo: content.topAnchor, constant: 14),
-            close.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12),
-            close.centerYAnchor.constraint(equalTo: heading.centerYAnchor),
-            close.widthAnchor.constraint(equalToConstant: 18), close.heightAnchor.constraint(equalToConstant: 18),
-            copy.trailingAnchor.constraint(equalTo: close.leadingAnchor, constant: -10),
+            closeButton.trailingAnchor.constraint(equalTo: content.trailingAnchor, constant: -12),
+            closeButton.centerYAnchor.constraint(equalTo: heading.centerYAnchor),
+            closeButton.widthAnchor.constraint(equalToConstant: 18), closeButton.heightAnchor.constraint(equalToConstant: 18),
+            copy.trailingAnchor.constraint(equalTo: closeButton.leadingAnchor, constant: -10),
             copy.centerYAnchor.constraint(equalTo: heading.centerYAnchor),
             scroll.topAnchor.constraint(equalTo: heading.bottomAnchor, constant: 12),
             scroll.leadingAnchor.constraint(equalTo: content.leadingAnchor, constant: 12),
@@ -333,6 +338,12 @@ private final class URLPreviewPanel: LinkPanel {
 
     @objc private func copyLink() { onCopy() }
     @objc private func closePreview() { onClose() }
+
+    func setInteractive(_ interactive: Bool) {
+        copy.isHidden = !interactive
+        closeButton.isHidden = !interactive
+        ignoresMouseEvents = !interactive
+    }
 
     func updateCopyFeedback(copied: Bool) {
         applyCopyFeedback(copied, to: copy, language: language, iconOnly: false)

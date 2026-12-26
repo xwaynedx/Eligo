@@ -576,9 +576,20 @@ final class ChooserPresentationLifecycleTests: XCTestCase {
         XCTAssertEqual(completions, 1, "The routing request finishes synchronously in the monitor callback")
         XCTAssertEqual(deferred.count, 1, "A second independent click during the fade cannot defer the same link again")
         XCTAssertTrue(current.ignoresMouseEvents)
+        XCTAssertFalse(current.canBecomeKey)
+        XCTAssertFalse(current.canBecomeMain)
         XCTAssertTrue(current.isVisible, "The visual fade may outlive the finished routing request")
+
+        present(controller) { _ in }
+        XCTAssertTrue(panel === current, "The next panel must wait for the outside click to finish changing focus")
+        XCTAssertEqual(mouse.globalHandlers.count, 1, "Do not monitor clicks for an invisible successor")
         let orderedOut = try await waitUntil(timeout: 1) { !current.isVisible }
         XCTAssertTrue(orderedOut, "Fade completion must orderOut the old panel")
+        let next = try XCTUnwrap(panel)
+        defer { next.orderOut(nil) }
+        XCTAssertFalse(next === current)
+        XCTAssertEqual(mouse.globalHandlers.count, 2)
+        XCTAssertTrue(next.isVisible)
     }
 
     func testNativeLocalMonitorDefersOutsideClickWithoutSwallowingItsDelivery() throws {

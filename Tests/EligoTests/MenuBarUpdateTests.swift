@@ -4,7 +4,7 @@ import XCTest
 @testable import Eligo
 
 /// Covers the update entries in the status item menu, the
-/// transient result popover, and language switching.
+/// transient result panel, and language switching.
 @MainActor
 final class MenuBarUpdateTests: XCTestCase {
     private let startDate = Date(timeIntervalSince1970: 1_800_000_000)
@@ -53,8 +53,8 @@ final class MenuBarUpdateTests: XCTestCase {
         menu.performActionForItem(at: menu.index(of: item))
     }
 
-    private func popoverText(_ controller: MenuBarController) -> String? {
-        let view = controller.confirmationPopoverForTesting?.contentViewController?.view
+    private func feedbackText(_ controller: MenuBarController) -> String? {
+        let view = controller.confirmationPanel?.contentView
         return view?.subviews.compactMap { $0 as? NSTextField }.first?.stringValue
     }
 
@@ -67,7 +67,7 @@ final class MenuBarUpdateTests: XCTestCase {
         XCTAssertNil(controller.menu.item(withTitle: "Update Available: 0.5.0…"))
     }
 
-    func testItemIsDisabledAndRenamedWhileCheckingThenRestoredWithResultPopover() async throws {
+    func testItemIsDisabledAndRenamedWhileCheckingThenRestoredWithResultPanel() async throws {
         let (defaults, cleanup) = makeIsolatedUserDefaults()
         defer { cleanup() }
         let clock = UpdateCheckerTestClock(startDate)
@@ -92,8 +92,12 @@ final class MenuBarUpdateTests: XCTestCase {
         XCTAssertEqual(item.title, "Checking for Updates…")
 
         fetcher.finishAll(outcome)
-        try await waitForUpdateCheckerTestCondition { controller.confirmationPopoverForTesting != nil }
-        XCTAssertEqual(popoverText(controller), "Eligo is up to date")
+        try await waitForUpdateCheckerTestCondition { controller.confirmationPanel != nil }
+        XCTAssertEqual(feedbackText(controller), "Eligo is up to date")
+        let feedback = try XCTUnwrap(controller.confirmationPanel)
+        XCTAssertFalse(feedback.canBecomeKey)
+        XCTAssertFalse(feedback.canBecomeMain)
+        XCTAssertTrue(feedback.ignoresMouseEvents)
         try await waitForUpdateCheckerTestCondition { item.isEnabled }
         XCTAssertEqual(item.title, "Check for Updates…")
     }
@@ -140,9 +144,9 @@ final class MenuBarUpdateTests: XCTestCase {
 
         clickItem(menu, checkItem)
         try await waitForUpdateCheckerTestCondition { menu.item(withTitle: "Update Available: 0.5.0…") != nil }
-        // The menu item updates inside the check, before the result popover is
-        // posted; wait for the popover text itself rather than reading once.
-        try await waitForUpdateCheckerTestCondition { self.popoverText(controller) == "Update available: 0.5.0" }
+        // The menu item updates inside the check, before the result panel is
+        // posted; wait for the panel text itself rather than reading once.
+        try await waitForUpdateCheckerTestCondition { self.feedbackText(controller) == "Update available: 0.5.0" }
 
         let updateItem = try XCTUnwrap(menu.item(withTitle: "Update Available: 0.5.0…"))
         clickItem(menu, updateItem)
@@ -152,10 +156,10 @@ final class MenuBarUpdateTests: XCTestCase {
         clickItem(menu, checkItem)
         try await waitForUpdateCheckerTestCondition { checker.knownUpdate == nil }
         XCTAssertNil(menu.item(withTitle: "Update Available: 0.5.0…"))
-        try await waitForUpdateCheckerTestCondition { self.popoverText(controller) == "Eligo is up to date" }
+        try await waitForUpdateCheckerTestCondition { self.feedbackText(controller) == "Eligo is up to date" }
     }
 
-    func testFailedManualCheckKeepsKnownUpdateItemAndShowsFailurePopover() async throws {
+    func testFailedManualCheckKeepsKnownUpdateItemAndShowsFailurePanel() async throws {
         let (checker, _, cleanup) = makeChecker(outcomes: [
             try updateAvailableOutcome(),
             .transportFailure(.networkUnavailable)
@@ -171,7 +175,7 @@ final class MenuBarUpdateTests: XCTestCase {
         clickItem(menu, checkItem)
         try await waitForUpdateCheckerTestCondition { checker.lastCheckResult == .failure(.networkUnavailable) }
         XCTAssertNotNil(menu.item(withTitle: "Update Available: 0.5.0…"))
-        try await waitForUpdateCheckerTestCondition { self.popoverText(controller) == "Could not check for updates: network unavailable" }
+        try await waitForUpdateCheckerTestCondition { self.feedbackText(controller) == "Could not check for updates: network unavailable" }
     }
 
     func testUpdateAvailableItemIsPresentAtLaunchWhenPersisted() async throws {
@@ -200,7 +204,7 @@ final class MenuBarUpdateTests: XCTestCase {
         XCTAssertNotNil(controller.menu.item(withTitle: "Update Available: 0.5.0…"))
     }
 
-    func testAutomaticCheckShowsNoPopover() async throws {
+    func testAutomaticCheckShowsNoPanel() async throws {
         let (checker, _, cleanup) = makeChecker(outcomes: [try updateAvailableOutcome()])
         defer { cleanup() }
         let controller = makeController(checker: checker)
@@ -210,7 +214,7 @@ final class MenuBarUpdateTests: XCTestCase {
         try await waitForUpdateCheckerTestCondition {
             controller.menu.item(withTitle: "Update Available: 0.5.0…") != nil
         }
-        XCTAssertNil(controller.confirmationPopoverForTesting)
+        XCTAssertNil(controller.confirmationPanel)
     }
 
     func testResultMessagesCoverEveryOutcomeInBothLanguages() async throws {
