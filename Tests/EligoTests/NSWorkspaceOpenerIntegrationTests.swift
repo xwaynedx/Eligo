@@ -474,7 +474,16 @@ final class WorkspaceForwardingFixture {
     }
 
     fileprivate func cleanup(phase: String = "teardown") async throws {
-        try await stopApplications()
+        do {
+            try await stopApplications()
+        } catch {
+            // Unregister the app even when its running process still needs the files.
+            do { try unregister(phase: phase) }
+            catch let cleanupError {
+                throw WorkspaceFixtureError.operation("Stopping failed: \(error); cleanup failed: \(cleanupError)")
+            }
+            throw error
+        }
         try unregister(phase: phase)
     }
 

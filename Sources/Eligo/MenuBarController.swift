@@ -244,16 +244,15 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
     @objc private func recallDeferredLink(_ sender: NSMenuItem) {
         guard let deferredID = sender.representedObject as? DeferredID else { return }
-        _ = router.recallDeferredLink(id: deferredID)
+        if router.recallDeferredLink(id: deferredID) {
+            clearConfirmationWindow?.cancelClear()
+        }
     }
 
     @objc private func clearDeferredLinks(_ sender: NSMenuItem) {
         guard sender.menu === menu else { return }
-        if let clearConfirmationWindow {
-            presentClearConfirmation(clearConfirmationWindow)
-            return
-        }
-        // New links may be deferred while the confirmation is open.
+        // Each explicit request gets a fresh snapshot. Later arrivals stay outside it.
+        clearConfirmationWindow?.cancelClear()
         let ids = Set(router.deferredLinkStore.items.map(\.id))
         let panel = LinkMenuPanel(language: appLanguageStore, purpose: .clearDeferredLinks(count: ids.count) { [weak self] confirmed in
             guard let self else { return }
