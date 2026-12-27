@@ -23,11 +23,28 @@ jobs:
   linux-checks:
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      docs_only: ${{ steps.changes.outputs.docs_only }}
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
           persist-credentials: false
+          fetch-depth: 0
+
+      - name: Identify documentation and website changes
+        id: changes
+        if: github.event_name == 'pull_request' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          # Compare the PR merge result with its base, or the whole push. Changelogs require both Macs.
+          if git diff --quiet --no-renames "$BASE_SHA" "$GITHUB_SHA" -- . \
+              ':!README.md' ':!README.zh-CN.md' ':!CONTRIBUTING.md' ':!SECURITY.md' \
+              ':!CONTEXT.md' ':!AGENTS.md' ':!docs/' ':!site/'; then
+            echo 'docs_only=true' >> "$GITHUB_OUTPUT"
+            echo 'Only documentation or website files changed. Both macOS jobs were skipped.' >> "$GITHUB_STEP_SUMMARY"
+          fi
 
       - name: Check GitHub Actions workflows
         run: |
@@ -50,23 +67,17 @@ jobs:
           retention-days: 90
           if-no-files-found: error
 
-  build-and-test:
-    name: build-and-test (${{ matrix.os }})
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: macos-15
-            runner: macos-15-intel
-            xcode: '16.4'
-          - os: macos-26
-            runner: macos-26
-            xcode: '26.6'
-    runs-on: ${{ matrix.runner }}
+  # Fixed names keep both required checks visible when the jobs are skipped.
+  macos-15:
+    name: build-and-test (macos-15)
+    needs: linux-checks
+    if: ${{ !cancelled() && needs.linux-checks.outputs.docs_only != 'true' }}
+    runs-on: macos-15-intel
     timeout-minutes: 30
     env:
-      DEVELOPER_DIR: /Applications/Xcode_${{ matrix.xcode }}.app/Contents/Developer
-    steps:
+      MACOS: macos-15
+      DEVELOPER_DIR: /Applications/Xcode_16.4.app/Contents/Developer
+    steps: &macos-steps
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
         with:
@@ -81,7 +92,7 @@ jobs:
         run: swift build 2>&1 | tee "$RUNNER_TEMP/ci-debug-build.log"
 
       - name: Build Universal Release
-        if: ${{ github.event_name != 'pull_request' || matrix.os != 'macos-15' }}
+        if: ${{ github.event_name != 'pull_request' || env.MACOS != 'macos-15' }}
         run: swift build -c release --arch arm64 --arch x86_64 2>&1 | tee "$RUNNER_TEMP/ci-release-build.log"
 
       - name: Test
@@ -94,7 +105,7 @@ jobs:
           python3 script/test-appkit.py "$test_bin_path/EligoPackageTests.xctest"
 
       - name: Test local build and installation scripts
-        if: ${{ github.event_name != 'pull_request' || matrix.os != 'macos-15' }}
+        if: ${{ github.event_name != 'pull_request' || env.MACOS != 'macos-15' }}
         run: python3 script/test-build-and-run.py 2>&1 | tee "$RUNNER_TEMP/ci-build-script-tests.log"
 
       - name: Build and smoke-test routing recovery CLI
@@ -104,7 +115,18 @@ jobs:
         if: always()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
-          name: ci-${{ matrix.os }}-${{ github.run_attempt }}
+          name: ci-${{ env.MACOS }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/ci-*.log
           retention-days: 90
           if-no-files-found: error
+
+  macos-26:
+    name: build-and-test (macos-26)
+    needs: linux-checks
+    if: ${{ !cancelled() && needs.linux-checks.outputs.docs_only != 'true' }}
+    runs-on: macos-26
+    timeout-minutes: 30
+    env:
+      MACOS: macos-26
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+    steps: *macos-steps
