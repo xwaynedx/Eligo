@@ -6,7 +6,7 @@ Releases produced by this process include the source and a prebuilt universal ap
 
 1. Keep `VERSION` and the planned versions in [CHANGELOG.md](../CHANGELOG.md) and [CHANGELOG.zh-CN.md](../CHANGELOG.zh-CN.md) consistent. Keep the release contents aligned across both languages. While preparing a release, keep the English notes under `Unreleased` and the Chinese notes under `尚未发布`.
 2. Push the release candidate to a temporary branch and open a pull request to `main`. Keep the branch up to date with `main`; require `linux-checks`, `build-and-test (macos-15)`, and `build-and-test (macos-26)` to pass on the same candidate before merging. Archive the complete workflow logs with the source-to-public commit mapping.
-3. On the release date, update both changelogs in the private source repository. Change their headings to `<version> — YYYY-MM-DD` using the actual publication date. Commit both changelogs together in the private source, export and review a fresh public candidate, then use the same pull-request process for the reviewed changes. After merging, wait for all three CI checks on the resulting `main` commit.
+3. On the release date, update both changelogs in the private source repository. Change their headings to `<version> — YYYY-MM-DD` using the actual publication date. Commit both changelogs together in the private source, export and review a fresh public candidate, then use the same pull-request process for the reviewed changes. Changing either changelog triggers both macOS jobs. After merging, wait for all three CI checks on the resulting `main` commit.
 4. Create a `v<version>` tag on the exact commit that passed CI. The tag must be `v` followed by the exact contents of `VERSION`; for example, `v0.3` and `v0.3.0` are different tags and produce different artifact names. Once a tag has been pushed, do not move or delete it.
 
 ## Tag-triggered application ZIP workflow
@@ -84,7 +84,7 @@ When this upgrade path is adopted, the notarized release gate is complete only a
 - Confirm the final bundle identifier is `io.github.xwaynedx.eligo`.
 - Review `README.md`, `README.zh-CN.md`, `CHANGELOG.md`, `CHANGELOG.zh-CN.md`, `docs/privacy.md`, and `docs/support.md`. Confirm that the language-switch links and both chooser screenshots are included in the public source tree.
 - Confirm the release notes template matches the installation and upgrade steps in both README files.
-- Confirm the public candidate has been reviewed and merged, and that all three CI checks passed on the exact commit to be tagged.
+- Confirm the public candidate has been reviewed and merged. On the exact `main` commit to be tagged, verify that Linux and both macOS jobs ran and passed. A skipped job does not count. If a documentation or website change skipped the macOS jobs, run CI manually on `main` and verify the run's commit SHA and all three results before tagging. Manual runs and the tag workflow always run the full suite.
 - Confirm the update-checker tests pass on that exact commit, including the tests that document request headers, the absence of cookies and credentials, redirect handling, and that the checker sends one request for each check without retrying by itself.
 - Confirm the tag is `v` followed by the exact contents of `VERSION`.
 
