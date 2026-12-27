@@ -95,6 +95,7 @@ When this upgrade path is adopted, the notarized release gate is complete only a
 - Validate installation, the macOS approval path, and the upgrade path exactly as written in the README and release notes: quit Eligo, replace the copy in Applications, reopen it, allow it when macOS requires approval, and confirm the version in About Eligo.
 - Confirm routing settings, the browser list, default-browser registration, and Launch at Login behavior match the current documentation after replacement.
 - Smoke default-browser registration, a Domain Rule, the Browser Chooser, and Launch at Login on the replacement build.
+- Replace both hidden comments in the release notes with highlights in English and Simplified Chinese. Preview the draft and confirm both summaries are visible and match the changelogs.
 - Confirm the draft release notes match both README files and name the correct assets.
 
 For the first prebuilt application release, the before-publication part of phase-one acceptance proves the end-to-end download, approval, upgrade, and routing smoke path on the maintainer's machine. Update Check is verified immediately after publication as part of the same chain. The complete real-browser matrix is deferred until before public promotion.
@@ -102,6 +103,7 @@ For the first prebuilt application release, the before-publication part of phase
 ### After manual publication
 
 - Confirm the release is published as a normal release, not a draft or prerelease, and that GitHub treats it as the latest release.
+- After publication and after every edit to the release notes, reopen the public release page. In each language, check that the highlights are visible, follow the installation and changelog links to the correct tag, and expand the instructions to confirm the checksum command appears in a code block and copies correctly.
 - Confirm the public assets have the same checksums as the validated draft assets. If they differ, treat the release as unvalidated and resolve it before announcing or relying on it.
 - Verify Update Check against the real release: a manual check reports the correct result, and its update traffic goes only to `api.github.com`. A manual check with networking unavailable reports a failure reason.
 - Confirm automatic checks are off by default. While they are off and no manual check is requested, Eligo produces no update traffic. After automatic checks are enabled, the first attempt records a new attempt time and update traffic goes only to `api.github.com`; reactivation or turning the setting off and on again within 24 hours does not record a new attempt or produce new update traffic.
