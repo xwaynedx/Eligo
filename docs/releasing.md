@@ -111,3 +111,12 @@ For the first prebuilt application release, the before-publication part of phase
 - Record the network-observation tool and what it showed.
 - Record any abandoned draft, its version, the reason, and which draft-recovery path was used; confirm its tag was not moved or deleted.
 - Record the machine, macOS version, and architecture used for acceptance, and state plainly which systems or architectures were built but not validated on real hardware.
+
+## Publish the website
+
+Website deployment is separate from app releases. Merging a pull request and pushing a version tag leave the live site unchanged.
+
+1. For the first deployment, set **Settings → Pages → Build and deployment → Source** to **GitHub Actions**. Restrict deployments in the `github-pages` environment to the `main` branch.
+2. Review both pages in `site/` against the current README files and the latest release. Check the language switch, interactive demo, and installation links.
+3. When ready to publish, open **Actions → Publish website → Run workflow**, select `main`, and confirm. The workflow uploads only `site/` from the selected commit.
+4. Open the deployment URL and check [简体中文](https://xwaynedx.github.io/Eligo/) and [English](https://xwaynedx.github.io/Eligo/en/). Verify that scripts, styles, and images load without CSP errors or requests to third-party services.
