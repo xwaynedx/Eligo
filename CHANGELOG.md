@@ -2,7 +2,7 @@
 
 English | [简体中文](CHANGELOG.zh-CN.md)
 
-## 0.3.0 — 2026-12-26
+## 0.3.0 — 2026-12-27
 
 Eligo 0.3.0 is the first version to include a prebuilt Mac app alongside the source code.
 

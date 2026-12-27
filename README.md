@@ -89,6 +89,10 @@ Settings is divided into General, Browsers, and Rules. General brings together r
 
 ### Download the prebuilt app
 
+> **Safari users**
+>
+> Before downloading, go to Safari → Settings → General and turn off **Open “safe” files after downloading** to keep the original ZIP for verification. If Safari asks for permission to download from GitHub, click **Allow**. You can restore the setting once both files have downloaded.
+
 1. Open [Releases](https://github.com/xwaynedx/Eligo/releases) and download `Eligo-<version>-macos-universal.zip` together with `Eligo-<version>-macos-universal.zip.sha256`. Put them in the same folder. The prebuilt app is a universal build for both Apple Silicon and Intel Macs.
 2. In that folder, open Terminal and run the following command, replacing `<version>` with the version you downloaded. Continue only when the file name is followed by `OK`.
 
@@ -108,8 +112,6 @@ The app is currently ad-hoc signed and not notarized by Apple.
 After installation, open Settings from the Eligo menu bar icon. In General, click **Set** in the **Default Browser** card. If macOS asks which browser to use, confirm Eligo as the default for HTTP and HTTPS links. You can also choose Eligo in System Settings → Desktop & Dock → Default web browser.
 
 ### Upgrade
-
-Eligo has no Dock icon. Replacing the file alone leaves the old version running.
 
 1. Quit Eligo from the menu bar.
 2. Replace the old Eligo in Applications with the newly downloaded and extracted Eligo.
