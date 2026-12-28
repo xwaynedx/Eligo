@@ -1,0 +1,176 @@
+/* 方案 C 的基础排版和通用控件。 */
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+html { scroll-behavior: smooth; }
+html:has(dialog[open]) { overflow: hidden; }
+body {
+  --ink: #17152e;
+  --accent: #181934;
+  --action: #483a91;
+  --text: #4e4967;
+  --line: #4d428926;
+  --violet: #684ac7;
+  --glass: linear-gradient(140deg, #ffffffda, #faf9ff90);
+  --shadow: 0 18px 45px -15px #41367829, 0 2px 7px #352c570c;
+  --section-y: clamp(4rem, 6vw, 5.75rem);
+  --round: 2rem;
+  --headline: clamp(1.65rem, 2.25vw, 2.05rem);
+  --content: 74rem;
+  --bar: 4.5rem;
+  margin: 0;
+  color: var(--ink);
+  font: 500 1rem/1.45 -apple-system, BlinkMacSystemFont, "Helvetica Neue", "PingFang SC", sans-serif;
+  -webkit-font-smoothing: antialiased;
+  min-height: 100svh;
+}
+button, a {
+  appearance: none;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+  text-decoration: none;
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+button, a, .actions, header, nav { display: flex; align-items: center; justify-content: center; }
+button:disabled, select:disabled { opacity: 1; cursor: default; }
+:is(button, a, summary, select):focus-visible { outline: 2px solid #6947ce; outline-offset: 4px; }
+#content:focus, #features:focus { outline: 0; }
+p, h1, h2, h3 { margin: 0; }
+img { display: block; height: auto; user-select: none; }
+svg { display: block; flex-shrink: 0; }
+.icon-defs { position: absolute; }
+.icon { width: 1.15em; height: 1.15em; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
+.glyph {
+  width: 1.25em;
+  height: 1.25em;
+  flex-shrink: 0;
+  fill: none;
+  stroke: currentColor;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+  stroke-width: 1.75;
+}
+.inner { width: min(84%, var(--content)); margin-inline: auto; }
+header { height: var(--bar); justify-content: space-between; }
+.brand { gap: .42em; font-size: 1.25rem; font-weight: 780; letter-spacing: -.042em; }
+.brand img { width: 1.4em; }
+nav { gap: 2em; font-size: .8125rem; font-weight: 600; }
+header nav > * { min-height: 44px; gap: .45em; }
+header nav > *:hover, .watch:hover { color: var(--accent); }
+.repo .external { width: .95em; margin-left: -.35em; stroke-width: 2.4; }
+.language::before { content: ""; height: 1.16em; width: 1px; background: currentColor; opacity: .3; margin-right: 1.35em; }
+.skip {
+  position: fixed;
+  z-index: 25;
+  top: 1rem;
+  left: calc(max(8vw, 50vw - 37rem) + 6.7rem);
+  padding: .65rem 1rem;
+  background: white;
+  border-radius: .74rem;
+  font-size: .9rem;
+  transform: translateY(-200%);
+}
+.skip:focus { transform: none; }
+.actions { gap: 1.33rem; }
+.download, .watch {
+  min-height: 2.5rem;
+  font-size: .875rem;
+  white-space: nowrap;
+  flex-shrink: 0;
+  font-weight: 650;
+  letter-spacing: -.025em;
+  gap: .55em;
+  transition: transform .18s, box-shadow .18s, color .18s;
+}
+.download {
+  padding: 0 1.32em;
+  background: var(--accent);
+  color: white;
+  border-radius: 2em;
+  box-shadow: 0 .12em .2em #1108390a, inset 0 1px 1px #ffffff4d;
+}
+.download .apple { height: 1.25em; width: 1.25em; }
+.download:hover { transform: translateY(-2px); box-shadow: 0 .45em 1em #20144522; }
+.download:active, .watch:active { transform: scale(.975); }
+.watch .icon { width: 1.28em; height: 1.28em; stroke-width: 1.55; }
+.watch:hover { color: var(--action); }
+.watch { min-width: 7.6em; }
+:lang(en) .watch { min-width: 7.25em; }
+.watch:not(.playing) .pause, .watch.playing .play { display: none; }
+.solid {
+  min-height: 2.62rem;
+  padding: .6rem 1.3rem;
+  gap: .6em;
+  color: white;
+  background: var(--accent);
+  border-radius: var(--round);
+  box-shadow: inset 0 1px #ffffff30, 0 2px 3px #241a4221;
+  font-size: .91rem;
+  line-height: 1.42;
+  font-weight: 640;
+  transition: transform .2s, box-shadow .2s;
+}
+.solid:hover { transform: translateY(-2px); box-shadow: 0 .4em 1.3em #261b4e22; }
+.solid:active { transform: none; }
+dialog {
+  width: min(450px, 91vw);
+  max-height: 88svh;
+  overflow: auto;
+  overscroll-behavior: contain;
+  container: rule / inline-size;
+  padding: 31px;
+  border: 1px solid #ffffff3b;
+  border-radius: 25px;
+  box-shadow: 0 24px 80px #0a032c42;
+  color: var(--ink);
+  background: #fffeff;
+  font-size: 15px;
+  line-height: 1.65;
+}
+dialog::backdrop { background: #100a2759; backdrop-filter: blur(10px); -webkit-backdrop-filter: blur(10px); }
+dialog h2 { font-size: 1.28rem; padding-right: 2rem; letter-spacing: -.04em; line-height: 1.25; }
+dialog p { opacity: .78; font-weight: 400; }
+dialog .note { border-top: 1px solid #9581b74d; font-size: 14px; padding-top: 16px; margin: 20px 0 12px; }
+button.close { position: absolute; top: 22px; right: 22px; height: 32px; width: 32px; border-radius: 50%; background: #9887c226; }
+button.close:hover { background: #9887c23d; }
+button.close .icon { width: 1.16em; height: 1.16em; }
+@media (min-width: 835px) and (max-width: 1140px) {
+  .inner { width: 91%; }
+  .actions { gap: 1rem; }
+}
+@media (max-width: 834px) {
+  body { --bar: 4rem; --section-y: 4.25rem; --headline: clamp(1.65rem, 5vw, 1.96rem); }
+  .inner { width: 90%; }
+  .brand { gap: .35em; }
+  nav { gap: clamp(.14rem, 1vw, .65rem); }
+  header nav > * { gap: .3em; }
+  .repo span, .repo .external, .language::before, .section-nav { display: none; }
+  .repo .icon, .language .icon { width: 1.32em; height: 1.32em; }
+  header nav a, .brand { min-width: 44px; min-height: 44px; }
+  .actions { gap: 1.1rem; }
+  .download, .watch { min-height: 44px; font-size: .84rem; }
+  .skip { top: var(--bar); left: 5%; }
+  .skip:not(:focus) { transform: translateY(-295%); }
+}
+@media (max-width: 370px) {
+  .language .icon { display: none; }
+  dialog { padding: 23px; }
+}
+@media (max-width: 355px) {
+  .inner { width: 93%; }
+  nav { gap: 0; }
+  .download, .watch { font-size: .8125rem; }
+}
+@media (max-width: 834px), (pointer: coarse) {
+  button.close { top: .66rem; right: .66rem; width: 44px; height: 44px; }
+  .solid, .below .shift-key, .mode-buttons button, .rule-controls button, .mapping select,
+  .below .text-link, .below .source-guide, footer a { min-height: 44px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+  *, *::before, *::after { transition: none !important; animation: none !important; }
+}
