@@ -9,7 +9,9 @@ struct WelcomeGuideView: View, AppLocalizing {
     @ObservedObject var appLanguageStore: AppLanguageStore
     @ObservedObject var browserRepository: BrowserRepository
     @ObservedObject var defaultBrowserController: DefaultBrowserController
+    @ObservedObject var updateChecker: UpdateChecker
     @State private var model: WelcomeGuideModel
+    @State private var automaticCheckDraft: Bool?
     @State private var transitionEdge: Edge = .trailing
 
     let onClose: () -> Void
@@ -20,6 +22,7 @@ struct WelcomeGuideView: View, AppLocalizing {
         appLanguageStore: AppLanguageStore,
         browserRepository: BrowserRepository,
         defaultBrowserController: DefaultBrowserController,
+        updateChecker: UpdateChecker,
         onClose: @escaping () -> Void,
         onOpenSettings: @escaping () -> Void,
         onAddFirstRule: @escaping () -> Void
@@ -27,6 +30,7 @@ struct WelcomeGuideView: View, AppLocalizing {
         self.appLanguageStore = appLanguageStore
         self.browserRepository = browserRepository
         self.defaultBrowserController = defaultBrowserController
+        self.updateChecker = updateChecker
         self.onClose = onClose
         self.onOpenSettings = onOpenSettings
         self.onAddFirstRule = onAddFirstRule
@@ -38,6 +42,10 @@ struct WelcomeGuideView: View, AppLocalizing {
 
     private var hasUsableBrowsers: Bool {
         !browserRepository.browsers.isEmpty && !browserRepository.enabledBrowsers.isEmpty
+    }
+
+    private var automaticCheckSelection: Bool {
+        automaticCheckDraft ?? updateChecker.welcomeGuideChoice
     }
 
     var activationComplete: Bool {
@@ -82,8 +90,11 @@ struct WelcomeGuideView: View, AppLocalizing {
         case .complete:
             CompleteStepView(
                 activationComplete: model.activationComplete,
-                onOpenSettings: onOpenSettings,
-                onAddFirstRule: onAddFirstRule,
+                automaticChecksEnabled: Binding(
+                    get: { automaticCheckSelection },
+                    set: { automaticCheckDraft = $0 }
+                ),
+                onContinue: { finish(then: model.activationComplete ? onAddFirstRule : onOpenSettings) },
                 appLanguageStore: appLanguageStore
             )
         }
@@ -110,12 +121,17 @@ struct WelcomeGuideView: View, AppLocalizing {
                 Button(t("Next"), action: goForward)
                     .keyboardShortcut(.defaultAction)
             } else {
-                Button(t("Start Using Eligo")) { onClose() }
+                Button(t("Start Using Eligo")) { finish(then: onClose) }
                     .keyboardShortcut(.defaultAction)
             }
         }
         .padding(.horizontal, 20)
         .padding(.vertical, 12)
+    }
+
+    private func finish(then action: () -> Void) {
+        updateChecker.saveAutomaticCheckChoice(enabled: automaticCheckSelection)
+        action()
     }
 
     private var browserDetail: String {
@@ -715,16 +731,16 @@ struct ActivationStepView: View, AppLocalizing {
 
 private struct CompleteStepView: View, AppLocalizing {
     let activationComplete: Bool
-    let onOpenSettings: () -> Void
-    let onAddFirstRule: () -> Void
+    @Binding var automaticChecksEnabled: Bool
+    let onContinue: () -> Void
     @ObservedObject var appLanguageStore: AppLanguageStore
 
     var body: some View {
-        VStack(spacing: 18) {
+        VStack(spacing: 12) {
             Spacer()
 
             Image(systemName: activationComplete ? "checkmark.seal.fill" : "menubar.rectangle")
-                .font(.system(size: 56))
+                .font(.system(size: 44))
                 .foregroundStyle(activationComplete ? .green : .secondary)
 
             Text(activationComplete ? t("You're All Set") : t("Ready When You Are"))
@@ -740,13 +756,11 @@ private struct CompleteStepView: View, AppLocalizing {
                 .fixedSize(horizontal: false, vertical: true)
                 .frame(maxWidth: 460)
 
-            // The follow-through for "introduce, don't configure": one
-            // clear next action. Activated users land on the Rules tab to
-            // create their first rule; others get plain Settings to finish
-            // activation.
-            Button(activationComplete ? t("Add Your First Rule") : t("Open Settings")) {
-                activationComplete ? onAddFirstRule() : onOpenSettings()
-            }
+            AutomaticUpdateCheckToggle(appLanguageStore: appLanguageStore, isOn: $automaticChecksEnabled)
+                .frame(maxWidth: 460)
+                .padding(.vertical, 4)
+
+            Button(activationComplete ? t("Add Your First Rule") : t("Open Settings"), action: onContinue)
 
             Spacer()
         }

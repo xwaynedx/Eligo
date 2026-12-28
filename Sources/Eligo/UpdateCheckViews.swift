@@ -1,0 +1,117 @@
+import SwiftUI
+
+struct AutomaticUpdateCheckToggle: View, AppLocalizing {
+    @ObservedObject var appLanguageStore: AppLanguageStore
+    @Binding var isOn: Bool
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Toggle(t("Automatically Check for Updates"), isOn: $isOn)
+            Text(t("When Eligo shows the chooser or a window, it checks GitHub directly for the latest version at most once a day. The request includes no device or usage information. Eligo never downloads or installs updates."))
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
+struct UpdateCheckControls: View, AppLocalizing {
+    @ObservedObject var appLanguageStore: AppLanguageStore
+    @ObservedObject var updateChecker: UpdateChecker
+    var alignment: HorizontalAlignment = .center
+    @Environment(\.openURL) private var openURL
+
+    var body: some View {
+        let result = updateChecker.lastCheckResult
+        let checking = result == .checking
+        VStack(alignment: alignment, spacing: 8) {
+            if let version = appLanguageStore.updateCheckResultMessage(
+                for: .updateAvailable, knownUpdate: updateChecker.knownUpdate
+            ) {
+                Text(version).fontWeight(.medium)
+            }
+
+            // The known release survives a failed check and a relaunch.
+            // Show its version once, independently of the most recent result.
+            if case let .rateLimited(retryAt) = result, retryAt > .now {
+                TimelineView(.explicit([Date.now, retryAt])) { context in
+                    resultLabel(result, now: context.date)
+                }
+            } else if result != .updateAvailable {
+                resultLabel(result)
+            }
+
+            HStack(spacing: 10) {
+                Button(t(checking ? "Checking for Updates…" : "Check for Updates")) {
+                    Task { await updateChecker.performCheck(trigger: .manual) }
+                }
+                .disabled(checking)
+
+                if let update = updateChecker.knownUpdate {
+                    Button(t("Go to Download Page")) {
+                        openURL(update.releasePageURL)
+                    }
+                }
+            }
+        }
+    }
+
+    @ViewBuilder private func resultLabel(_ result: UpdateCheckResult, now: Date = Date()) -> some View {
+        if let message = appLanguageStore.updateCheckResultMessage(
+            for: result, knownUpdate: updateChecker.knownUpdate, now: now
+        ) {
+            Text(message)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+}
+
+extension AppLanguageStore {
+    func updateCheckResultMessage(
+        for result: UpdateCheckResult, knownUpdate: KnownUpdate?, now: Date = Date()
+    ) -> String? {
+        switch result {
+        case .idle, .checking:
+            return nil
+        case .upToDate:
+            return text("Eligo is up to date")
+        case .updateAvailable:
+            guard let update = knownUpdate else { return nil }
+            return format("Update available: %@", update.displayVersion)
+        case .releaseUnavailable:
+            return text("No release information available")
+        case let .rateLimited(retryAt):
+            // A past or exactly-due retry time means the local wait is over
+            // (the server may send a stale time). It does not promise the
+            // next request will succeed.
+            guard retryAt > now else {
+                return text("Too many requests. Try again now.")
+            }
+            return text("Too many requests. Try again later.")
+        case let .failure(failure):
+            return format("Could not check for updates: %@", updateCheckFailureMessage(failure))
+        }
+    }
+
+    private func updateCheckFailureMessage(_ failure: UpdateCheckFailure) -> String {
+        switch failure {
+        case .networkUnavailable:
+            return text("network unavailable")
+        case .timeout:
+            return text("request timed out")
+        case .cancelled:
+            return text("cancelled")
+        case .invalidResponse:
+            return text("invalid response")
+        case let .serverError(statusCode):
+            return format("server error (%ld)", statusCode)
+        case let .unexpectedHTTPStatus(statusCode):
+            return format("unexpected HTTP status (%ld)", statusCode)
+        case .invalidCurrentVersion:
+            return text("invalid current version")
+        }
+    }
+}

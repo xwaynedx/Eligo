@@ -309,61 +309,10 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     private func showUpdateCheckResult(_ result: UpdateCheckResult) {
-        guard let text = updateCheckResultMessage(for: result) else { return }
+        guard let text = appLanguageStore.updateCheckResultMessage(
+            for: result, knownUpdate: updateChecker.knownUpdate
+        ) else { return }
         showTransientConfirmation(text)
-    }
-
-    /// The transient result line shown under the menu bar icon after a manual
-    /// check. Returns nil for results that must not surface (idle, still
-    /// checking) and for an update-available result with no known update,
-    /// which the checker's state machine rules out.
-    ///
-    /// The rate-limit message deliberately carries no clock time or date:
-    /// retrying early is free (no request is sent while limited), so the
-    /// only information the user needs is "trying now is pointless". This
-    /// keeps the copy in the same real-elapsed-time domain as the limiter
-    /// itself — no calendar arithmetic, no DST edge cases.
-    func updateCheckResultMessage(for result: UpdateCheckResult, now: Date = Date()) -> String? {
-        switch result {
-        case .idle, .checking:
-            return nil
-        case .upToDate:
-            return appLanguageStore.text("Eligo is up to date")
-        case .updateAvailable:
-            guard let update = updateChecker.knownUpdate else { return nil }
-            return appLanguageStore.format("Update available: %@", update.displayVersion)
-        case .releaseUnavailable:
-            return appLanguageStore.text("No release information available")
-        case let .rateLimited(retryAt):
-            // A past or exactly-due retry time means the local wait is over
-            // (the server may send a stale time). It does not promise the
-            // next request will succeed.
-            guard retryAt > now else {
-                return appLanguageStore.text("Too many requests. Try again now.")
-            }
-            return appLanguageStore.text("Too many requests. Try again later.")
-        case let .failure(failure):
-            return appLanguageStore.format("Could not check for updates: %@", updateCheckFailureMessage(failure))
-        }
-    }
-
-    private func updateCheckFailureMessage(_ failure: UpdateCheckFailure) -> String {
-        switch failure {
-        case .networkUnavailable:
-            return appLanguageStore.text("network unavailable")
-        case .timeout:
-            return appLanguageStore.text("request timed out")
-        case .cancelled:
-            return appLanguageStore.text("cancelled")
-        case .invalidResponse:
-            return appLanguageStore.text("invalid response")
-        case let .serverError(statusCode):
-            return appLanguageStore.format("server error (%ld)", statusCode)
-        case let .unexpectedHTTPStatus(statusCode):
-            return appLanguageStore.format("unexpected HTTP status (%ld)", statusCode)
-        case .invalidCurrentVersion:
-            return appLanguageStore.text("invalid current version")
-        }
     }
 
     private func updateAlwaysShowChooserState(isEnabled: Bool, language: AppLanguage? = nil) {
