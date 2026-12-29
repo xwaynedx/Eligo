@@ -502,12 +502,13 @@ final class UpdateChecker: ObservableObject {
         persistState()
     }
 
-    /// The General-settings toggle action. Flipping the switch in either
-    /// direction counts as the user's choice; turning it on immediately
-    /// performs an automatic check when one is due. `setAutomaticChecksEnabled`
-    /// on its own stays ignorant of the choice marking so that other entry
-    /// points (e.g. the welcome guide) can decide for themselves.
-    func userToggledAutomaticChecks(enabled: Bool) {
+    /// This preset only affects the guide. Until the user finishes it,
+    /// activation continues to use the saved setting.
+    var welcomeGuideChoice: Bool {
+        hasUserMadeAutomaticCheckChoice ? automaticChecksEnabled : true
+    }
+
+    func saveAutomaticCheckChoice(enabled: Bool) {
         setAutomaticChecksEnabled(enabled)
         markUserMadeAutomaticCheckChoice()
         guard enabled else { return }

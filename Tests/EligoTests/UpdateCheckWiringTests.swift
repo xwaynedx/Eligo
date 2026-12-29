@@ -1,5 +1,6 @@
 import AppKit
 import Foundation
+import ServiceManagement
 import XCTest
 @testable import Eligo
 
@@ -30,13 +31,34 @@ final class UpdateCheckWiringTests: XCTestCase {
         updateOutcome(statusCode: 200, body: try validReleaseBody(tag: tag))
     }
 
+    func testGuidePresetDoesNotEnableAutomaticChecksOnUpgradeOrOverrideAnExplicitOffChoice() async throws {
+        let (defaults, cleanup) = makeIsolatedUserDefaults()
+        defer { cleanup() }
+        let fetcher = StubUpdateReleaseFetcher(outcomes: [try upToDateOutcome(tag: "v0.3.0")])
+        let old = UpdateChecker(currentVersion: "0.3.0", userDefaults: defaults, releaseFetcher: fetcher)
+        _ = try await performUpdateCheckerCheck(on: old, trigger: .manual)
+
+        let upgraded = UpdateChecker(currentVersion: "0.4.0", userDefaults: defaults, releaseFetcher: fetcher)
+        XCTAssertTrue(upgraded.welcomeGuideChoice)
+        XCTAssertFalse(upgraded.hasUserMadeAutomaticCheckChoice)
+        XCTAssertFalse(upgraded.automaticChecksEnabled)
+        _ = try await performUpdateCheckerCheck(on: upgraded, trigger: .automatic)
+        XCTAssertEqual(fetcher.requestCount, 1)
+
+        upgraded.saveAutomaticCheckChoice(enabled: false)
+        let reopened = UpdateChecker(currentVersion: "0.4.0", userDefaults: defaults, releaseFetcher: fetcher)
+        XCTAssertTrue(reopened.hasUserMadeAutomaticCheckChoice)
+        XCTAssertFalse(reopened.welcomeGuideChoice)
+        XCTAssertFalse(reopened.automaticChecksEnabled)
+    }
+
     // Acceptance: first turn-on with no throttling sends one request; later
     // reactivation does not repeat it.
     func testFirstToggleOnSendsOneRequestAndReactivationDoesNotRepeat() async throws {
         let (checker, _, fetcher, cleanup) = try makeFixture(outcomes: [try upToDateOutcome()])
         defer { cleanup() }
 
-        checker.userToggledAutomaticChecks(enabled: true)
+        checker.saveAutomaticCheckChoice(enabled: true)
         XCTAssertTrue(checker.automaticChecksEnabled)
         try await waitForUpdateCheckerTestCondition { fetcher.requestCount == 1 }
         try await waitForUpdateCheckerTestCondition { checker.lastCheckResult == .upToDate }
@@ -52,18 +74,18 @@ final class UpdateCheckWiringTests: XCTestCase {
         let (checker, clock, fetcher, cleanup) = try makeFixture(outcomes: [try upToDateOutcome(), try upToDateOutcome()])
         defer { cleanup() }
 
-        checker.userToggledAutomaticChecks(enabled: true)
+        checker.saveAutomaticCheckChoice(enabled: true)
         try await waitForUpdateCheckerTestCondition { fetcher.requestCount == 1 }
         try await waitForUpdateCheckerTestCondition { checker.lastCheckResult == .upToDate }
 
-        checker.userToggledAutomaticChecks(enabled: false)
-        checker.userToggledAutomaticChecks(enabled: true)
+        checker.saveAutomaticCheckChoice(enabled: false)
+        checker.saveAutomaticCheckChoice(enabled: true)
         try await Task.sleep(nanoseconds: 50_000_000)
         XCTAssertEqual(fetcher.requestCount, 1)
 
         clock.advance(by: UpdateChecker.automaticCheckInterval + 1)
-        checker.userToggledAutomaticChecks(enabled: false)
-        checker.userToggledAutomaticChecks(enabled: true)
+        checker.saveAutomaticCheckChoice(enabled: false)
+        checker.saveAutomaticCheckChoice(enabled: true)
         try await waitForUpdateCheckerTestCondition { fetcher.requestCount == 2 }
     }
 
@@ -79,13 +101,13 @@ final class UpdateCheckWiringTests: XCTestCase {
         XCTAssertEqual(limited, .rateLimited(retryAt: startDate.addingTimeInterval(120)))
         XCTAssertEqual(fetcher.requestCount, 1)
 
-        checker.userToggledAutomaticChecks(enabled: true)
+        checker.saveAutomaticCheckChoice(enabled: true)
         try await Task.sleep(nanoseconds: 50_000_000)
         XCTAssertEqual(fetcher.requestCount, 1)
 
         clock.advance(by: 121)
-        checker.userToggledAutomaticChecks(enabled: false)
-        checker.userToggledAutomaticChecks(enabled: true)
+        checker.saveAutomaticCheckChoice(enabled: false)
+        checker.saveAutomaticCheckChoice(enabled: true)
         try await waitForUpdateCheckerTestCondition { fetcher.requestCount == 2 }
     }
 
@@ -96,18 +118,19 @@ final class UpdateCheckWiringTests: XCTestCase {
         defer { cleanup() }
 
         XCTAssertFalse(checker.hasUserMadeAutomaticCheckChoice)
-        checker.userToggledAutomaticChecks(enabled: true)
+        checker.saveAutomaticCheckChoice(enabled: true)
         XCTAssertTrue(checker.hasUserMadeAutomaticCheckChoice)
 
         let (second, _, _, secondCleanup) = try makeFixture(outcomes: [])
         defer { secondCleanup() }
         XCTAssertFalse(second.hasUserMadeAutomaticCheckChoice)
-        second.userToggledAutomaticChecks(enabled: true)
-        second.userToggledAutomaticChecks(enabled: false)
+        second.saveAutomaticCheckChoice(enabled: true)
+        second.saveAutomaticCheckChoice(enabled: false)
         XCTAssertTrue(second.hasUserMadeAutomaticCheckChoice)
+        XCTAssertFalse(second.welcomeGuideChoice)
     }
 
-    // Only the settings toggle action records the user's choice.
+    // Only an explicit choice in Settings or the guide counts.
     func testDirectEnableWithoutToggleActionDoesNotMarkChoice() async throws {
         let (checker, _, _, cleanup) = try makeFixture(outcomes: [])
         defer { cleanup() }
@@ -174,6 +197,7 @@ final class UpdateCheckWiringTests: XCTestCase {
             routingPreferencesStore: RoutingPreferencesStore(userDefaults: defaults),
             setupGuideStore: SetupGuideStore(userDefaults: defaults),
             appLanguageStore: AppLanguageStore(userDefaults: defaults, systemPreferredLanguages: ["en-US"]),
+            launchAtLoginController: LaunchAtLoginController(service: StubLaunchItemService(status: .notRegistered)),
             defaultBrowserController: DefaultBrowserController(manager: ControlledDefaultBrowserHandlers(), bundleIdentifier: "test.eligo"),
             updateChecker: checker
         )

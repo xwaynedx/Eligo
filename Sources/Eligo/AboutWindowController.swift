@@ -9,12 +9,13 @@ final class AboutWindowController: NSWindowController {
     private var languageCancellable: AnyCancellable?
 
     init(appLanguageStore: AppLanguageStore,
+         updateChecker: UpdateChecker,
          applicationPresentationController: ApplicationPresentationController) {
         self.appLanguageStore = appLanguageStore
         self.applicationPresentationController = applicationPresentationController
 
         let hostingController = NSHostingController(
-            rootView: AboutView(appLanguageStore: appLanguageStore)
+            rootView: AboutView(appLanguageStore: appLanguageStore, updateChecker: updateChecker)
         )
         let window = EligoWindow(contentViewController: hostingController)
         window.panelFocus = applicationPresentationController.panelFocus
@@ -45,12 +46,13 @@ final class AboutWindowController: NSWindowController {
 
 struct AboutView: View, AppLocalizing {
     @ObservedObject var appLanguageStore: AppLanguageStore
+    @ObservedObject var updateChecker: UpdateChecker
     @State private var isSupportPresented = false
     @State private var didCopySupportInfo = false
 
     var body: some View {
         ScrollView {
-            VStack(alignment: .center, spacing: 18) {
+            VStack(alignment: .center, spacing: 12) {
                 Image(nsImage: EligoIcon.appIcon(size: 76))
                     .resizable()
                     .frame(width: 76, height: 76)
@@ -68,6 +70,8 @@ struct AboutView: View, AppLocalizing {
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                 }
+
+                UpdateCheckControls(appLanguageStore: appLanguageStore, updateChecker: updateChecker)
 
                 informationSection(
                     title: t("Privacy"),

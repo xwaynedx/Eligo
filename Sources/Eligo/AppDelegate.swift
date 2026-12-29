@@ -94,12 +94,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         aboutWindowController = AboutWindowController(
             appLanguageStore: appLanguageStore,
+            updateChecker: updateChecker,
             applicationPresentationController: applicationPresentationController
         )
         welcomeWindowController = WelcomeWindowController(
             appLanguageStore: appLanguageStore,
             browserRepository: browserRepository,
             defaultBrowserController: defaultBrowserController,
+            updateChecker: updateChecker,
             applicationPresentationController: applicationPresentationController,
             onOpenSettings: { [weak self] in self?.showSettings() },
             onAddFirstRule: { [weak self] in self?.showSettingsRevealingRules() }

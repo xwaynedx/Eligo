@@ -10,6 +10,7 @@ final class WelcomeWindowController: NSWindowController, NSWindowDelegate {
     private let appLanguageStore: AppLanguageStore
     private let browserRepository: BrowserRepository
     private let defaultBrowserController: DefaultBrowserController
+    private let updateChecker: UpdateChecker
     private let applicationPresentationController: ApplicationPresentationController
     private let onOpenSettings: () -> Void
     private let onAddFirstRule: () -> Void
@@ -18,6 +19,7 @@ final class WelcomeWindowController: NSWindowController, NSWindowDelegate {
         appLanguageStore: AppLanguageStore,
         browserRepository: BrowserRepository,
         defaultBrowserController: DefaultBrowserController,
+        updateChecker: UpdateChecker,
         applicationPresentationController: ApplicationPresentationController,
         onOpenSettings: @escaping () -> Void,
         onAddFirstRule: @escaping () -> Void
@@ -25,6 +27,7 @@ final class WelcomeWindowController: NSWindowController, NSWindowDelegate {
         self.appLanguageStore = appLanguageStore
         self.browserRepository = browserRepository
         self.defaultBrowserController = defaultBrowserController
+        self.updateChecker = updateChecker
         self.applicationPresentationController = applicationPresentationController
         self.onOpenSettings = onOpenSettings
         self.onAddFirstRule = onAddFirstRule
@@ -53,6 +56,7 @@ final class WelcomeWindowController: NSWindowController, NSWindowDelegate {
                 appLanguageStore: appLanguageStore,
                 browserRepository: browserRepository,
                 defaultBrowserController: defaultBrowserController,
+                updateChecker: updateChecker,
                 onClose: { [weak window] in window?.close() },
                 onOpenSettings: { [weak window, onOpenSettings] in
                     window?.close()

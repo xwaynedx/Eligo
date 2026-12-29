@@ -223,12 +223,11 @@ final class MenuBarUpdateTests: XCTestCase {
         let (languageDefaults, languageCleanup) = makeIsolatedUserDefaults()
         defer { languageCleanup() }
         let language = AppLanguageStore(userDefaults: languageDefaults, systemPreferredLanguages: ["en-US"])
-        let controller = makeController(checker: checker, language: language)
         _ = try await performUpdateCheckerCheck(on: checker, trigger: .manual)
         XCTAssertNotNil(checker.knownUpdate)
 
-        XCTAssertNil(controller.updateCheckResultMessage(for: .idle))
-        XCTAssertNil(controller.updateCheckResultMessage(for: .checking))
+        XCTAssertNil(language.updateCheckResultMessage(for: .idle, knownUpdate: checker.knownUpdate))
+        XCTAssertNil(language.updateCheckResultMessage(for: .checking, knownUpdate: checker.knownUpdate))
 
         let calendar = Calendar.current
         let now = try XCTUnwrap(calendar.date(
@@ -252,9 +251,9 @@ final class MenuBarUpdateTests: XCTestCase {
         ]
         for (result, english, chinese) in cases {
             language.select(.english)
-            XCTAssertEqual(controller.updateCheckResultMessage(for: result, now: now), english, "English text for \(result)")
+            XCTAssertEqual(language.updateCheckResultMessage(for: result, knownUpdate: checker.knownUpdate, now: now), english, "English text for \(result)")
             language.select(.simplifiedChinese)
-            XCTAssertEqual(controller.updateCheckResultMessage(for: result, now: now), chinese, "Chinese text for \(result)")
+            XCTAssertEqual(language.updateCheckResultMessage(for: result, knownUpdate: checker.knownUpdate, now: now), chinese, "Chinese text for \(result)")
         }
     }
 
@@ -269,7 +268,6 @@ final class MenuBarUpdateTests: XCTestCase {
         let (languageDefaults, languageCleanup) = makeIsolatedUserDefaults()
         defer { languageCleanup() }
         let language = AppLanguageStore(userDefaults: languageDefaults, systemPreferredLanguages: ["en-US"])
-        let controller = makeController(checker: checker, language: language)
         let calendar = Calendar.current
         let now = try XCTUnwrap(calendar.date(
             from: DateComponents(year: 2027, month: 3, day: 10, hour: 12, minute: 0)
@@ -287,9 +285,9 @@ final class MenuBarUpdateTests: XCTestCase {
             (now.addingTimeInterval(24 * 60 * 60), "Too many requests. Try again later.", "请求过于频繁，请稍后重试。")
         ] {
             language.select(.english)
-            XCTAssertEqual(controller.updateCheckResultMessage(for: .rateLimited(retryAt: retryAt), now: now), english)
+            XCTAssertEqual(language.updateCheckResultMessage(for: .rateLimited(retryAt: retryAt), knownUpdate: checker.knownUpdate, now: now), english)
             language.select(.simplifiedChinese)
-            XCTAssertEqual(controller.updateCheckResultMessage(for: .rateLimited(retryAt: retryAt), now: now), chinese)
+            XCTAssertEqual(language.updateCheckResultMessage(for: .rateLimited(retryAt: retryAt), knownUpdate: checker.knownUpdate, now: now), chinese)
         }
     }
 

@@ -436,10 +436,12 @@ private final class DefaultBrowserWindowFixture {
     let language: AppLanguageStore
     let login = DefaultBrowserTestLoginService()
     let presentation = ApplicationPresentationController()
+    let updateChecker: UpdateChecker
     let settings: SettingsWindowController
     var navigation: [String] = []
     lazy var welcome = WelcomeWindowController(
         appLanguageStore: language, browserRepository: repository, defaultBrowserController: controller,
+        updateChecker: updateChecker,
         applicationPresentationController: presentation,
         onOpenSettings: { [weak self] in self?.navigation.append("settings") },
         onAddFirstRule: { [weak self] in self?.navigation.append("rules") }
@@ -452,11 +454,12 @@ private final class DefaultBrowserWindowFixture {
         repository = scopeDestination.repository
         language = AppLanguageStore(userDefaults: defaults, systemPreferredLanguages: systemPreferredLanguages)
         controller = DefaultBrowserController(manager: handlers, bundleIdentifier: "test.eligo", schedule: scheduler.schedule)
+        updateChecker = makeTestUpdateChecker(userDefaults: defaults)
         settings = SettingsWindowController(
             browserRepository: repository, routingPreferencesStore: RoutingPreferencesStore(userDefaults: defaults),
             appLanguageStore: language, launchAtLoginController: LaunchAtLoginController(service: login),
             defaultBrowserController: controller, applicationPresentationController: presentation,
-            updateChecker: makeTestUpdateChecker(userDefaults: defaults)
+            updateChecker: updateChecker
         )
     }
 

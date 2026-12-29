@@ -1,14 +1,22 @@
 import AppKit
 import Foundation
+import ServiceManagement
+import SwiftUI
 import XCTest
 @testable import Eligo
 
-/// Covers the Automatically Check for Updates toggle
-/// in the real settings window — presence, accessibility label, and the wiring
-/// of a flip all the way to the checker.
+/// Exercises the real controls with isolated preferences and an injected release fetcher.
 @MainActor
 final class UpdateCheckSettingsIntegrationTests: XCTestCase {
     private let startDate = Date(timeIntervalSince1970: 1_800_000_000)
+
+    private func enableAccessibility() -> () -> Void {
+        let app = NSApplication.shared
+        let enhancedUI = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
+        let wasEnhanced = app.accessibilityAttributeValue(enhancedUI) as? Bool ?? false
+        app.accessibilitySetValue(true, forAttribute: enhancedUI)
+        return { app.accessibilitySetValue(wasEnhanced, forAttribute: enhancedUI) }
+    }
 
     private func a11yChildren(of node: AnyObject) -> [AnyObject] {
         guard let object = node as? NSObject else { return [] }
@@ -31,18 +39,21 @@ final class UpdateCheckSettingsIntegrationTests: XCTestCase {
         return String(describing: raw)
     }
 
-    private func a11yPress(_ node: AnyObject) {
-        guard let object = node as? NSObject else { return }
-        let selector = NSSelectorFromString("accessibilityPerformPress")
-        guard object.responds(to: selector) else { return }
-        _ = object.perform(selector)
+    private func a11yPress(_ node: AnyObject, file: StaticString = #filePath, line: UInt = #line) {
+        XCTAssertTrue(node.accessibilityPerformPress?() == true, file: file, line: line)
     }
 
-    private func findToggle(in node: AnyObject, label: String, depth: Int = 0) -> AnyObject? {
+    private func a11yValue(of node: AnyObject) -> Any? {
+        let selector = #selector(NSAccessibilityProtocol.accessibilityValue)
+        guard let object = node as? NSObject, object.responds(to: selector) else { return nil }
+        return object.perform(selector)?.takeUnretainedValue()
+    }
+
+    private func findElement(in node: AnyObject, label: String, depth: Int = 0) -> AnyObject? {
         guard depth < 14 else { return nil }
-        if a11yLabel(of: node) == label { return node }
+        if a11yLabel(of: node) == label || a11yValue(of: node) as? String == label { return node }
         for child in a11yChildren(of: node) {
-            if let found = findToggle(in: child, label: label, depth: depth + 1) {
+            if let found = findElement(in: child, label: label, depth: depth + 1) {
                 return found
             }
         }
@@ -58,12 +69,173 @@ final class UpdateCheckSettingsIntegrationTests: XCTestCase {
         return lines
     }
 
+    private func element(
+        _ label: String, in view: NSView, file: StaticString = #filePath, line: UInt = #line
+    ) async throws -> AnyObject {
+        var match: AnyObject?
+        try await waitForUpdateCheckerTestCondition({
+            view.layoutSubtreeIfNeeded()
+            match = self.findElement(in: view, label: label)
+            return match != nil
+        }, file: file, line: line)
+        return try XCTUnwrap(match, "Missing \(label): \(treeDescription(of: view))", file: file, line: line)
+    }
+
+    private func control(
+        _ name: String, in view: NSView, role: String = "AXButton",
+        file: StaticString = #filePath, line: UInt = #line
+    ) async throws -> AnyObject {
+        let node = try await element(name, in: view, file: file, line: line)
+        XCTAssertEqual(a11yRole(of: node), role, file: file, line: line)
+        XCTAssertEqual(a11yLabel(of: node), name, file: file, line: line)
+        return node
+    }
+
+    private func showFinalStep(_ guide: WelcomeWindowController, activated: Bool = false) async throws -> NSView {
+        guide.show()
+        let view = try XCTUnwrap(guide.window?.contentView)
+        for heading in ["Welcome to Eligo", "How Eligo Routes Your Links", "Rules and Routing Scope",
+                        "Make Eligo the Default Browser"] {
+            a11yPress(try await element("Next", in: view))
+            _ = try await element(heading, in: view)
+        }
+        a11yPress(try await element(activated ? "Next" : "Set Up Later", in: view))
+        _ = try await element("Start Using Eligo", in: view)
+        return view
+    }
+
+    func testWelcomeCompletionSavesBeforeNavigationAndOnlyChecksWhenEnabled() async throws {
+        let restore = enableAccessibility()
+        defer { restore() }
+        let cases: [(button: String, previous: Bool?, enabled: Bool)] = [
+            ("Start Using Eligo", nil, true), ("Start Using Eligo", nil, false),
+            ("Open Settings", nil, true), ("Add Your First Rule", nil, true),
+            ("Start Using Eligo", true, false), ("Start Using Eligo", false, true),
+            ("Open Settings", true, false), ("Open Settings", false, true),
+            ("Add Your First Rule", true, false), ("Add Your First Rule", false, true)
+        ]
+        for (button, previous, enabled) in cases {
+            let (defaults, cleanup) = makeIsolatedUserDefaults()
+            defer { cleanup() }
+            let destination = try ScopeDestinationFixture(userDefaults: defaults)
+            defer { destination.cleanup() }
+            let activated = button == "Add Your First Rule"
+            let handlers = ControlledDefaultBrowserHandlers()
+            if activated { handlers.handlers = ["http": "test.eligo", "https": "test.eligo"] }
+            let fetcher = StubUpdateReleaseFetcher(outcomes: [
+                updateOutcome(statusCode: 200, body: try validReleaseBody(tag: "v0.3.0"))
+            ])
+            let checker = UpdateChecker(currentVersion: "0.3.0", userDefaults: defaults, releaseFetcher: fetcher)
+            if let previous {
+                checker.saveAutomaticCheckChoice(enabled: previous)
+                if previous {
+                    try await waitForUpdateCheckerTestCondition { checker.lastCheckResult == .upToDate }
+                }
+            }
+            var navigation: [String] = []
+            func navigate(_ target: String) {
+                XCTAssertTrue(checker.hasUserMadeAutomaticCheckChoice)
+                XCTAssertEqual(checker.automaticChecksEnabled, enabled)
+                navigation.append(target)
+            }
+            let guide = WelcomeWindowController(
+                appLanguageStore: AppLanguageStore(userDefaults: defaults, systemPreferredLanguages: ["en-US"]),
+                browserRepository: destination.repository,
+                defaultBrowserController: DefaultBrowserController(manager: handlers, bundleIdentifier: "test.eligo"),
+                updateChecker: checker, applicationPresentationController: ApplicationPresentationController(),
+                onOpenSettings: { navigate("Open Settings") }, onAddFirstRule: { navigate("Add Your First Rule") }
+            )
+            defer { guide.window?.close() }
+            let view = try await showFinalStep(guide, activated: activated)
+            let toggle = try await control("Automatically Check for Updates", in: view, role: "AXCheckBox")
+            let initial = previous ?? true
+            XCTAssertEqual((a11yValue(of: toggle) as? NSNumber)?.boolValue, initial, button)
+            if initial != enabled { a11yPress(toggle) }
+            XCTAssertEqual(checker.hasUserMadeAutomaticCheckChoice, previous != nil, button)
+            XCTAssertEqual(checker.automaticChecksEnabled, previous ?? false, button)
+            a11yPress(try await element(button, in: view))
+            try await waitForUpdateCheckerTestCondition { guide.window?.isVisible == false }
+            XCTAssertEqual(checker.automaticChecksEnabled, enabled)
+            XCTAssertTrue(checker.hasUserMadeAutomaticCheckChoice)
+            XCTAssertEqual(navigation, button == "Start Using Eligo" ? [] : [button])
+            if enabled {
+                try await waitForUpdateCheckerTestCondition { checker.lastCheckResult == .upToDate }
+            }
+            XCTAssertEqual(fetcher.requestCount, previous == true || enabled ? 1 : 0, button)
+        }
+    }
+
+    func testWelcomeBackRetainsDraftAndSkipOrCloseDiscardsIt() async throws {
+        let restore = enableAccessibility()
+        defer { restore() }
+        let (defaults, cleanup) = makeIsolatedUserDefaults()
+        defer { cleanup() }
+        let fetcher = StubUpdateReleaseFetcher(outcomes: [
+            updateOutcome(statusCode: 200, body: try validReleaseBody(tag: "v0.3.0"))
+        ])
+        let checker = UpdateChecker(currentVersion: "0.3.0", userDefaults: defaults, releaseFetcher: fetcher)
+        let guide = WelcomeWindowController(
+            appLanguageStore: AppLanguageStore(userDefaults: defaults, systemPreferredLanguages: ["en-US"]),
+            browserRepository: BrowserRepository(
+                scanner: StubBrowserScanner(result: []), preferences: BrowserPreferences(userDefaults: defaults)
+            ),
+            defaultBrowserController: DefaultBrowserController(
+                manager: ControlledDefaultBrowserHandlers(), bundleIdentifier: "test.eligo"
+            ),
+            updateChecker: checker, applicationPresentationController: ApplicationPresentationController(),
+            onOpenSettings: { XCTFail("Unexpected navigation") }, onAddFirstRule: { XCTFail("Unexpected navigation") }
+        )
+        defer { guide.window?.close() }
+        let label = "Automatically Check for Updates"
+        for close in [false, true] {
+            for finalStep in [false, true] {
+                if finalStep {
+                    let view = try await showFinalStep(guide)
+                    a11yPress(try await element(label, in: view))
+                    a11yPress(try await element("Back", in: view))
+                    a11yPress(try await element("Set Up Later", in: view))
+                    let toggle = try await element(label, in: view)
+                    XCTAssertEqual((a11yValue(of: toggle) as? NSNumber)?.boolValue, false)
+                    XCTAssertFalse(checker.hasUserMadeAutomaticCheckChoice)
+                } else {
+                    guide.show()
+                }
+                let window = try XCTUnwrap(guide.window)
+                if close {
+                    window.performClose(nil)
+                } else {
+                    let content = try XCTUnwrap(window.contentView)
+                    a11yPress(try await element("Skip", in: content))
+                }
+                try await waitForUpdateCheckerTestCondition { !window.isVisible }
+                XCTAssertFalse(checker.automaticChecksEnabled)
+                XCTAssertFalse(checker.hasUserMadeAutomaticCheckChoice)
+                XCTAssertNil(defaults.data(forKey: UpdateChecker.storageKey))
+            }
+        }
+
+        checker.saveAutomaticCheckChoice(enabled: true)
+        try await waitForUpdateCheckerTestCondition { checker.lastCheckResult == .upToDate }
+        let previous = try await showFinalStep(guide)
+        a11yPress(try await element(label, in: previous))
+        a11yPress(try await element("Skip", in: previous))
+        try await waitForUpdateCheckerTestCondition { guide.window?.isVisible == false }
+        XCTAssertTrue(checker.automaticChecksEnabled)
+
+        checker.saveAutomaticCheckChoice(enabled: false)
+        let reopened = try await showFinalStep(guide)
+        let off = try await element(label, in: reopened)
+        XCTAssertEqual((a11yValue(of: off) as? NSNumber)?.boolValue, false)
+        a11yPress(off)
+        a11yPress(try await element("Start Using Eligo", in: reopened))
+        try await waitForUpdateCheckerTestCondition { checker.automaticChecksEnabled }
+        _ = try await performUpdateCheckerCheck(on: checker, trigger: .automatic)
+        XCTAssertEqual(fetcher.requestCount, 1)
+    }
+
     func testAutomaticCheckToggleExistsWithAccessibleNameAndWiresThroughToChecker() async throws {
-        let app = NSApplication.shared
-        let enhancedUI = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
-        let wasEnhanced = app.accessibilityAttributeValue(enhancedUI) as? Bool ?? false
-        app.accessibilitySetValue(true, forAttribute: enhancedUI)
-        defer { app.accessibilitySetValue(wasEnhanced, forAttribute: enhancedUI) }
+        let restore = enableAccessibility()
+        defer { restore() }
 
         let (defaults, cleanup) = makeIsolatedUserDefaults()
         defer { cleanup() }
@@ -85,7 +257,7 @@ final class UpdateCheckSettingsIntegrationTests: XCTestCase {
             browserRepository: repository,
             routingPreferencesStore: RoutingPreferencesStore(userDefaults: defaults),
             appLanguageStore: language,
-            launchAtLoginController: LaunchAtLoginController(),
+            launchAtLoginController: LaunchAtLoginController(service: StubLaunchItemService(status: .notRegistered)),
             defaultBrowserController: DefaultBrowserController(manager: ControlledDefaultBrowserHandlers(), bundleIdentifier: "test.eligo"),
             applicationPresentationController: ApplicationPresentationController(),
             updateChecker: checker
@@ -101,7 +273,7 @@ final class UpdateCheckSettingsIntegrationTests: XCTestCase {
 
         var toggle: AnyObject?
         try await waitForUpdateCheckerTestCondition {
-            toggle = self.findToggle(in: contentView, label: "Automatically Check for Updates")
+            toggle = self.findElement(in: contentView, label: "Automatically Check for Updates")
             return toggle != nil
         }
         let found = try XCTUnwrap(toggle, "toggle not found; tree:\n\(self.treeDescription(of: window))")
@@ -110,8 +282,7 @@ final class UpdateCheckSettingsIntegrationTests: XCTestCase {
         XCTAssertFalse(checker.automaticChecksEnabled)
         XCTAssertFalse(checker.hasUserMadeAutomaticCheckChoice)
 
-        // Press through the accessibility action: the same activation a
-        // keyboard or VoiceOver user performs on the focused control.
+        // Exercise the accessibility action independently of keyboard focus traversal.
         a11yPress(found)
         try await waitForUpdateCheckerTestCondition { checker.automaticChecksEnabled }
         XCTAssertTrue(checker.hasUserMadeAutomaticCheckChoice)
@@ -125,25 +296,37 @@ final class UpdateCheckSettingsIntegrationTests: XCTestCase {
 
         // The real settings control re-renders when the language changes.
         language.select(.simplifiedChinese)
-        try await waitForUpdateCheckerTestCondition {
-            self.findToggle(in: contentView, label: "自动检查更新") != nil
-        }
+        _ = try await control("自动检查更新", in: contentView, role: "AXCheckBox")
+        _ = try await element(
+            "每天最多一次直接向 GitHub 查询最新版本号，请求里不带设备或使用信息。Eligo 显示选择器或窗口时检查，不下载也不安装。",
+            in: contentView
+        )
         language.select(.english)
-        try await waitForUpdateCheckerTestCondition {
-            self.findToggle(in: contentView, label: "Automatically Check for Updates") != nil
-        }
+        _ = try await control("Automatically Check for Updates", in: contentView, role: "AXCheckBox")
+        window.close()
+
+        // This user's only choices so far were made in the real General settings window.
+        let guide = WelcomeWindowController(
+            appLanguageStore: language, browserRepository: repository,
+            defaultBrowserController: DefaultBrowserController(
+                manager: ControlledDefaultBrowserHandlers(), bundleIdentifier: "test.eligo"
+            ),
+            updateChecker: checker, applicationPresentationController: ApplicationPresentationController(),
+            onOpenSettings: { XCTFail("Unexpected navigation") }, onAddFirstRule: { XCTFail("Unexpected navigation") }
+        )
+        defer { guide.window?.close() }
+        let finalStep = try await showFinalStep(guide)
+        let guideToggle = try await control("Automatically Check for Updates", in: finalStep, role: "AXCheckBox")
+        XCTAssertEqual((a11yValue(of: guideToggle) as? NSNumber)?.boolValue, false)
+        language.select(.simplifiedChinese)
+        let translated = try await control("自动检查更新", in: finalStep, role: "AXCheckBox")
+        XCTAssertEqual((a11yValue(of: translated) as? NSNumber)?.boolValue, false)
+        XCTAssertEqual(fetcher.requestCount, 1)
     }
 
-    // Acceptance 12 with both real entries in one fixture: the menu action
-    // starts a manual check whose response is held; pressing the actual
-    // settings toggle joins the same in-flight check instead of starting a
-    // second request.
     func testMenuActionAndSettingsToggleJoinTheSameInFlightCheck() async throws {
-        let app = NSApplication.shared
-        let enhancedUI = NSAccessibility.Attribute(rawValue: "AXEnhancedUserInterface")
-        let wasEnhanced = app.accessibilityAttributeValue(enhancedUI) as? Bool ?? false
-        app.accessibilitySetValue(true, forAttribute: enhancedUI)
-        defer { app.accessibilitySetValue(wasEnhanced, forAttribute: enhancedUI) }
+        let restore = enableAccessibility()
+        defer { restore() }
 
         let (defaults, cleanup) = makeIsolatedUserDefaults()
         defer { cleanup() }
@@ -161,6 +344,13 @@ final class UpdateCheckSettingsIntegrationTests: XCTestCase {
         )
         let language = AppLanguageStore(userDefaults: defaults, systemPreferredLanguages: ["en-US"])
         let routing = RoutingPreferencesStore(userDefaults: defaults)
+        let presentation = ApplicationPresentationController()
+        let about = AboutWindowController(
+            appLanguageStore: language, updateChecker: checker, applicationPresentationController: presentation
+        )
+        about.show()
+        defer { about.window?.close() }
+        let aboutView = try XCTUnwrap(about.window?.contentView)
         let menuController = MenuBarController(
             onOpenSettings: {}, onRescanBrowsers: {}, onHelpSetDefaultBrowser: {},
             onOpenAbout: {}, onShowWelcomeGuide: {},
@@ -178,9 +368,9 @@ final class UpdateCheckSettingsIntegrationTests: XCTestCase {
             ),
             routingPreferencesStore: routing,
             appLanguageStore: language,
-            launchAtLoginController: LaunchAtLoginController(),
+            launchAtLoginController: LaunchAtLoginController(service: StubLaunchItemService(status: .notRegistered)),
             defaultBrowserController: DefaultBrowserController(manager: ControlledDefaultBrowserHandlers(), bundleIdentifier: "test.eligo"),
-            applicationPresentationController: ApplicationPresentationController(),
+            applicationPresentationController: presentation,
             updateChecker: checker
         )
         controller.show()
@@ -194,7 +384,7 @@ final class UpdateCheckSettingsIntegrationTests: XCTestCase {
 
         var toggle: AnyObject?
         try await waitForUpdateCheckerTestCondition {
-            toggle = self.findToggle(in: contentView, label: "Automatically Check for Updates")
+            toggle = self.findElement(in: contentView, label: "Automatically Check for Updates")
             return toggle != nil
         }
         let found = try XCTUnwrap(toggle, "toggle not found; tree:\n\(self.treeDescription(of: window))")
@@ -204,6 +394,11 @@ final class UpdateCheckSettingsIntegrationTests: XCTestCase {
         let item = try XCTUnwrap(menu.item(withTitle: "Check for Updates…"))
         menu.performActionForItem(at: menu.index(of: item))
         try await waitForUpdateCheckerTestCondition { fetcher.requestCount == 1 }
+        XCTAssertFalse(item.isEnabled)
+        for view in [aboutView, contentView] {
+            let button = try await control("Checking for Updates…", in: view)
+            XCTAssertEqual(button.isAccessibilityEnabled?(), false)
+        }
 
         // Pressing the real settings toggle joins the in-flight check.
         a11yPress(found)
@@ -212,5 +407,99 @@ final class UpdateCheckSettingsIntegrationTests: XCTestCase {
         fetcher.finishAll(outcome)
         try await waitForUpdateCheckerTestCondition { checker.lastCheckResult == .upToDate }
         XCTAssertEqual(fetcher.requestCount, 1)
+        for view in [aboutView, contentView] {
+            _ = try await element("Eligo is up to date", in: view)
+        }
+
+        // Send all three manual actions in the same main-actor turn, before
+        // SwiftUI has a chance to disable the other two buttons.
+        let settingsButton = try await control("Check for Updates", in: contentView)
+        let aboutButton = try await control("Check for Updates", in: aboutView)
+        XCTAssertEqual(settingsButton.isAccessibilityEnabled?(), true)
+        XCTAssertEqual(aboutButton.isAccessibilityEnabled?(), true)
+        XCTAssertTrue(item.isEnabled)
+        a11yPress(settingsButton)
+        a11yPress(aboutButton)
+        menu.performActionForItem(at: menu.index(of: item))
+        try await waitForUpdateCheckerTestCondition {
+            checker.inFlightCheckWaiterCount == 3 && fetcher.requestCount == 2
+        }
+        fetcher.finishAll(updateOutcome(statusCode: 200, body: try validReleaseBody(tag: "v0.5.0")))
+        try await waitForUpdateCheckerTestCondition { checker.lastCheckResult == .updateAvailable }
+        XCTAssertEqual(fetcher.requestCount, 2)
+        XCTAssertNotNil(menu.item(withTitle: "Update Available: 0.5.0…"))
+        for view in [aboutView, contentView] {
+            _ = try await element("Update available: 0.5.0", in: view)
+            _ = try await control("Go to Download Page", in: view)
+        }
+
+        language.select(.simplifiedChinese)
+        _ = try await control("检查更新", in: contentView)
+        a11yPress(try await control("检查更新", in: aboutView))
+        try await waitForUpdateCheckerTestCondition { fetcher.requestCount == 3 }
+        fetcher.finishAll(.transportFailure(.networkUnavailable))
+        for view in [aboutView, contentView] {
+            _ = try await element("检查更新失败：网络不可用", in: view)
+            _ = try await element("发现新版本 0.5.0", in: view)
+            _ = try await control("前往下载页", in: view)
+        }
+        XCTAssertNotNil(menu.item(withTitle: "发现新版本（0.5.0）…"))
+    }
+
+    func testDownloadButtonOpensPersistedReleaseThroughSystemLinkAction() async throws {
+        let restore = enableAccessibility()
+        defer { restore() }
+        let (defaults, cleanup) = makeIsolatedUserDefaults()
+        defer { cleanup() }
+        let checker = UpdateChecker(
+            currentVersion: "0.3.0", userDefaults: defaults,
+            releaseFetcher: StubUpdateReleaseFetcher(outcomes: [
+                updateOutcome(statusCode: 200, body: try validReleaseBody(tag: "v0.5.0"))
+            ])
+        )
+        _ = try await performUpdateCheckerCheck(on: checker, trigger: .manual)
+        let restored = makeTestUpdateChecker(userDefaults: defaults)
+        XCTAssertEqual(restored.lastCheckResult, .idle)
+        let language = AppLanguageStore(userDefaults: defaults, systemPreferredLanguages: ["en-US"])
+        var opened: [URL] = []
+        let controls = UpdateCheckControls(appLanguageStore: language, updateChecker: restored)
+            .environment(\.openURL, OpenURLAction { url in
+                opened.append(url)
+                return .handled
+            })
+        let window = NSWindow(contentViewController: NSHostingController(rootView: controls))
+        window.isReleasedWhenClosed = false
+        window.makeKeyAndOrderFront(nil)
+        defer { window.close() }
+        let content = try XCTUnwrap(window.contentView)
+        _ = try await element("Update available: 0.5.0", in: content)
+        let button = try await element("Go to Download Page", in: content)
+        XCTAssertEqual(a11yRole(of: button), "AXButton")
+        a11yPress(button)
+
+        let menu = MenuBarController(
+            onOpenSettings: {}, onRescanBrowsers: {}, onHelpSetDefaultBrowser: {},
+            onOpenAbout: {}, onShowWelcomeGuide: {},
+            routingPreferencesStore: RoutingPreferencesStore(userDefaults: defaults), appLanguageStore: language,
+            updateChecker: restored, router: URLRouter(), activator: ImmediateTestActivator(),
+            urlOpener: { opened.append($0) }, onQuit: {}
+        )
+        let available = try XCTUnwrap(menu.menu.item(withTitle: "Update Available: 0.5.0…"))
+        menu.menu.performActionForItem(at: menu.menu.index(of: available))
+        let page = URL(string: "https://github.com/xwaynedx/Eligo/releases/tag/v0.5.0")!
+        XCTAssertEqual(opened, [page, page])
+
+        let url = try XCTUnwrap(opened.first)
+        let policy = RoutingPolicy()
+        let destination = OpenDestinationID(browserID: "test.browser", mode: .normal)
+        let github = try DomainMatcher(host: "github.com", includesSubdomains: false)
+        let rule = DomainRule(matcher: github, destinationID: destination)
+        let settings = try RoutingSettings(scope: .allDomains, rules: [rule], alwaysShowChooser: false)
+        XCTAssertEqual(policy.plan(for: url, settings: .default), .choose(reason: .noMatchingRule))
+        XCTAssertEqual(policy.plan(for: url, settings: settings), .open(destinationID: destination, reason: .domainRule))
+        let outside = try settings.replacing(scope: .allExceptThese(matchers: [github], bypassDestinationID: destination))
+        XCTAssertEqual(policy.plan(for: url, settings: outside), .open(destinationID: destination, reason: .bypassed))
+        XCTAssertEqual(policy.plan(for: url, settings: try outside.replacing(alwaysShowChooser: true)),
+                       .choose(reason: .alwaysShowChooser(base: .bypassed)))
     }
 }
