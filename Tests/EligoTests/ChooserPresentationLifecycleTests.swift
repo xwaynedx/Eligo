@@ -550,19 +550,28 @@ final class ChooserPresentationLifecycleTests: XCTestCase {
 
     func testOutsideClickFinishIsSynchronousWhileFadeCompletionOrdersOut() async throws {
         let mouse = ChooserMouseEventSource()
+        let successorDisplayed = expectation(description: "Display the pending chooser after the fade")
+        successorDisplayed.assertForOverFulfill = true
         var panel: NSPanel?
         var deferred: [IncomingLink] = []
         let controller = ChooserWindowController(
             appLanguageStore: makeEnglishAppLanguageStore(),
-            displayPanel: {
-                panel = $0
-                $0.orderFrontRegardless()
+            displayPanel: { next in
+                let previous = panel
+                if let previous {
+                    XCTAssertFalse(previous.isVisible, "Order out the old panel before showing its successor")
+                }
+                panel = next
+                next.orderFrontRegardless()
+                if previous != nil { successorDisplayed.fulfill() }
             },
             mouseEvents: mouse.events,
             now: { mouse.now },
             onDeferLink: { deferred.append($0) }
         )
+        defer { withExtendedLifetime(controller) { panel?.orderOut(nil) } }
         var completions = 0
+        let started = ContinuousClock.now
         present(controller) { destination in
             XCTAssertNil(destination)
             completions += 1
@@ -570,6 +579,7 @@ final class ChooserPresentationLifecycleTests: XCTestCase {
         let current = try XCTUnwrap(panel)
         XCTAssertTrue(current.isVisible)
 
+        let clicked = ContinuousClock.now
         mouse.globalHandlers[0](mouse.click())
         mouse.globalHandlers[0](mouse.click(at: mouse.now + 2))
 
@@ -583,10 +593,14 @@ final class ChooserPresentationLifecycleTests: XCTestCase {
         present(controller) { _ in }
         XCTAssertTrue(panel === current, "The next panel must wait for the outside click to finish changing focus")
         XCTAssertEqual(mouse.globalHandlers.count, 1, "Do not monitor clicks for an invisible successor")
-        let orderedOut = try await waitUntil(timeout: 1) { !current.isVisible }
-        XCTAssertTrue(orderedOut, "Fade completion must orderOut the old panel")
+        // The display callback marks the end of the handoff. Bound the wait for a missing callback.
+        let queued = ContinuousClock.now
+        let result = await XCTWaiter.fulfillment(of: [successorDisplayed], timeout: 10)
+        print("CHOOSER_FADE initialDisplay=\(started.duration(to: clicked))",
+              "enqueue=\(clicked.duration(to: queued))", "successorWait=\(queued.duration(to: .now))")
+        XCTAssertEqual(result, .completed)
+        XCTAssertFalse(current.isVisible, "Fade completion must orderOut the old panel")
         let next = try XCTUnwrap(panel)
-        defer { next.orderOut(nil) }
         XCTAssertFalse(next === current)
         XCTAssertEqual(mouse.globalHandlers.count, 2)
         XCTAssertTrue(next.isVisible)

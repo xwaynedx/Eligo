@@ -526,7 +526,11 @@ final class WorkspaceForwardingFixture {
     }
 
     private func registrationPaths() throws -> [String] {
-        let dump = try WorkspaceFixtureTools.run("/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister", ["-dump"])
+        // A full registry dump can take over 30 seconds on Intel CI runners.
+        let dump = try WorkspaceFixtureTools.run(
+            "/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister",
+            ["-dump"], timeout: 60
+        )
         return try Self.registrationPaths(in: dump, for: bundleIdentifier)
     }
 
