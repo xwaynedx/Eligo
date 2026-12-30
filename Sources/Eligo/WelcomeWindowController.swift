@@ -37,7 +37,6 @@ final class WelcomeWindowController: NSWindowController, NSWindowDelegate {
         window.styleMask = [.titled, .closable, .miniaturizable]
         window.title = "Eligo"
         window.titleVisibility = .hidden
-        window.setContentSize(NSSize(width: 640, height: 420))
         window.isReleasedWhenClosed = false
 
         super.init(window: window)
@@ -68,6 +67,8 @@ final class WelcomeWindowController: NSWindowController, NSWindowDelegate {
                 }
             )
         )
+        // Installing a new hosting controller can reset the window size before layout.
+        window.setContentSize(NSSize(width: 640, height: 420))
         window.center()
         applicationPresentationController.windowWillShow(userInitiated: userInitiated)
         window.makeKeyAndOrderFront(nil)
