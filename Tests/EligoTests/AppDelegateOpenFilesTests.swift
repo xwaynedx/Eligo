@@ -5,31 +5,36 @@ import XCTest
 
 @MainActor
 final class AppDelegateOpenFilesTests: XCTestCase {
+    private func installURLHandler(on delegate: AppDelegate) -> () -> Void {
+        delegate.applicationWillFinishLaunching(
+            Notification(name: NSApplication.willFinishLaunchingNotification, object: NSApplication.shared)
+        )
+        return {
+            delegate.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
+            NSAppleEventManager.shared().removeEventHandler(
+                forEventClass: AEEventClass(kInternetEventClass), andEventID: AEEventID(kAEGetURL)
+            )
+        }
+    }
+
+    private func sendURL(_ value: String) throws {
+        let event = NSAppleEventDescriptor(
+            eventClass: AEEventClass(kInternetEventClass), eventID: AEEventID(kAEGetURL),
+            targetDescriptor: .currentProcess(), returnID: AEReturnID(kAutoGenerateReturnID),
+            transactionID: AETransactionID(kAnyTransactionID)
+        )
+        event.setParam(NSAppleEventDescriptor(string: value), forKeyword: keyDirectObject)
+        _ = try event.sendEvent(options: [.waitForReply, .neverInteract], timeout: 3)
+    }
+
     func testWillFinishLaunchingReceivesGetURLBeforeRoutingIsReady() throws {
         let stack = SimulatedWindowStack()
         let focus = stack.makeFocus()
         let fixture = try OpenFilesFixture(panelFocus: focus)
-        defer { fixture.cleanup() }
-        let eventClass = AEEventClass(kInternetEventClass)
-        let eventID = AEEventID(kAEGetURL)
-        fixture.delegate.applicationWillFinishLaunching(
-            Notification(name: NSApplication.willFinishLaunchingNotification, object: NSApplication.shared)
-        )
-        defer {
-            fixture.delegate.applicationWillTerminate(Notification(name: NSApplication.willTerminateNotification))
-            NSAppleEventManager.shared().removeEventHandler(forEventClass: eventClass, andEventID: eventID)
-        }
+        let uninstall = installURLHandler(on: fixture.delegate)
+        defer { uninstall(); fixture.cleanup() }
 
         let url = try XCTUnwrap(URL(string: "https://first.example/path?q=1#section"))
-        func sendURL(_ value: String) throws {
-            let event = NSAppleEventDescriptor(
-                eventClass: eventClass, eventID: eventID, targetDescriptor: .currentProcess(),
-                returnID: AEReturnID(kAutoGenerateReturnID), transactionID: AETransactionID(kAnyTransactionID)
-            )
-            event.setParam(NSAppleEventDescriptor(string: value), forKeyword: keyDirectObject)
-            _ = try event.sendEvent(options: [.waitForReply, .neverInteract], timeout: 3)
-        }
-
         try sendURL(url.absoluteString)
         XCTAssertEqual(fixture.router.pendingCount, 1)
         XCTAssertNil(fixture.router.activeRequestID)
@@ -59,6 +64,171 @@ final class AppDelegateOpenFilesTests: XCTestCase {
         try sendURL(url.absoluteString)
         XCTAssertEqual(received, [url, url])
         XCTAssertFalse(focus.isHandingOff)
+    }
+
+    func testColdGetURLStartsDueCheckWithoutBlockingRuleOrChooser() async throws {
+        let fetcher = ControlledUpdateReleaseFetcher()
+        let stack = SimulatedWindowStack()
+        let fixture = try OpenFilesFixture(panelFocus: stack.makeFocus(), fetcher: fetcher)
+        let uninstall = installURLHandler(on: fixture.delegate)
+        defer {
+            fetcher.finishAll(.transportFailure(.cancelled))
+            uninstall()
+            fixture.cleanup()
+        }
+        fixture.checker.setAutomaticChecksEnabled(true)
+        let first = try XCTUnwrap(URL(string: "https://first.example.com/path?private=1"))
+        try fixture.routing.replace(with: RoutingSettings(scope: .allDomains, rules: [DomainRule(
+            matcher: DomainMatcher(host: "first.example.com", includesSubdomains: false),
+            destinationID: OpenDestinationID(browserID: fixture.browser.id, mode: .normal)
+        )], alwaysShowChooser: false))
+        try sendURL(first.absoluteString)
+        XCTAssertEqual(fixture.router.pendingCount, 1)
+        try await waitForUpdateCheckerTestCondition { fetcher.requestCount == 1 }
+
+        var panels: [NSPanel] = []
+        let chooser = ChooserWindowController(
+            appLanguageStore: fixture.language, displayPanel: { panels.append($0) },
+            mouseEvents: ChooserMouseEventSource().events
+        )
+        let launcher = RecordingDestinationLauncher(results: [true])
+        let coordinator = LinkRoutingCoordinator(
+            browserRepository: fixture.repository, destinationLauncher: launcher, chooser: chooser,
+            activator: ImmediateTestActivator(), routingPreferencesStore: fixture.routing,
+            appLanguageStore: fixture.language, onOpenSettings: { XCTFail("Unexpected settings") }
+        )
+        var routing: Task<Void, Never>?
+        fixture.router.setHandler { routing = coordinator.route($0) }
+        try await XCTUnwrap(routing).value
+        XCTAssertEqual(launcher.openedURLs, [first])
+        XCTAssertTrue(panels.isEmpty)
+        XCTAssertNil(fixture.router.activeRequestID)
+
+        try sendURL("https://second.example.com/choose")
+        try await XCTUnwrap(routing).value
+        XCTAssertEqual(panels.count, 1)
+        let view = try XCTUnwrap(browserChooserView(in: panels.first?.contentView))
+        XCTAssertEqual(fixture.checker.lastCheckResult, .checking)
+        fetcher.finishAll(.transportFailure(.networkUnavailable))
+        try await waitForUpdateCheckerTestCondition { fixture.checker.lastCheckResult == .failure(.networkUnavailable) }
+        XCTAssertTrue(stack.moves.isEmpty)
+        XCTAssertNotNil(fixture.router.activeRequestID)
+        view.onCancel?()
+        XCTAssertNil(fixture.router.activeRequestID)
+        XCTAssertEqual(fetcher.requestCount, 1)
+    }
+
+    func testQueuedGetURLChecksOnReceiptAndDoesNotRecheckOnDequeueOrRecall() async throws {
+        let fetcher = StubUpdateReleaseFetcher(outcomes: [.transportFailure(.timeout)])
+        let fixture = try OpenFilesFixture(fetcher: fetcher)
+        let uninstall = installURLHandler(on: fixture.delegate)
+        defer { uninstall(); fixture.cleanup() }
+        var requests: [RoutingRequest] = []
+        fixture.router.setHandler { requests.append($0) }
+        try sendURL("https://first.example/held")
+        await nextMainQueueTurn()
+        XCTAssertEqual(fixture.checker.lastCheckResult, .idle)
+
+        fixture.checker.setAutomaticChecksEnabled(true)
+        try sendURL("http://second.example/queued?secret=1#fragment")
+        try await waitForUpdateCheckerTestCondition { fixture.checker.lastCheckResult == .failure(.timeout) }
+        XCTAssertEqual(fetcher.urls, [UpdateChecker.productionReleaseURL])
+        XCTAssertEqual(fixture.router.pendingCount, 1)
+        XCTAssertEqual(requests.count, 1)
+
+        // Make another check due before either internal delivery.
+        fixture.clock.advance(by: UpdateChecker.automaticCheckInterval + 1)
+        try XCTUnwrap(requests.first).finish()
+        let second = try XCTUnwrap(requests.last)
+        let deferred = fixture.router.deferLink(second.link)
+        second.finish()
+        XCTAssertTrue(fixture.router.recallDeferredLink(id: deferred.id))
+        try XCTUnwrap(requests.last).finish()
+        await nextMainQueueTurn()
+        XCTAssertEqual(requests.map { $0.link.url.lastPathComponent }, ["held", "queued", "queued"])
+        XCTAssertTrue(fixture.checker.shouldAutomaticallyCheckNow)
+        XCTAssertEqual(fetcher.requestCount, 1)
+    }
+
+    func testGetURLRespectsInputTypeRateLimitAndFailedAttemptInterval() async throws {
+        let fetcher = StubUpdateReleaseFetcher(outcomes: [
+            updateOutcome(statusCode: 429, headers: ["Retry-After": "120"]),
+            .transportFailure(.timeout), updateOutcome(statusCode: 404)
+        ])
+        let fixture = try OpenFilesFixture(fetcher: fetcher)
+        let uninstall = installURLHandler(on: fixture.delegate)
+        defer { uninstall(); fixture.cleanup() }
+        fixture.router.setHandler { $0.finish() }
+        let checker = fixture.checker
+        checker.setAutomaticChecksEnabled(true)
+        try sendURL("mailto:test@example.com")
+        try sendURL("https:///missing-host")
+        fixture.delegate.application(NSApplication.shared, openFiles: ["/tmp/local.html"])
+        await nextMainQueueTurn()
+        XCTAssertEqual(checker.lastCheckResult, .idle)
+        XCTAssertEqual(fetcher.requestCount, 0)
+
+        let webLink = "https://example.com/"
+        _ = try await performUpdateCheckerCheck(on: checker, trigger: .manual)
+        try sendURL(webLink)
+        await nextMainQueueTurn()
+        XCTAssertEqual(fetcher.requestCount, 1)
+        fixture.clock.advance(by: 121)
+        try sendURL(webLink)
+        try await waitForUpdateCheckerTestCondition { checker.lastCheckResult == .failure(.timeout) }
+        for seconds in [UpdateChecker.automaticCheckInterval - 1, 1] {
+            fixture.clock.advance(by: seconds)
+            try sendURL(webLink)
+            await nextMainQueueTurn()
+            XCTAssertEqual(fetcher.requestCount, 2)
+            XCTAssertEqual(checker.lastCheckResult, .failure(.timeout))
+        }
+        fixture.clock.advance(by: 1)
+        try sendURL(webLink)
+        try await waitForUpdateCheckerTestCondition { checker.lastCheckResult == .releaseUnavailable }
+        XCTAssertEqual(fetcher.requestCount, 3)
+    }
+
+    func testGetURLAndActivationInEitherOrderShareOneRequestIncludingManualCheck() async throws {
+        let activation = Notification(name: NSApplication.didBecomeActiveNotification)
+        for first in ["link", "activation", "manual"] {
+            let fetcher = ControlledUpdateReleaseFetcher()
+            let fixture = try OpenFilesFixture(fetcher: fetcher)
+            let uninstall = installURLHandler(on: fixture.delegate)
+            defer {
+                fetcher.finishAll(.transportFailure(.cancelled))
+                uninstall()
+                fixture.cleanup()
+            }
+            fixture.checker.setAutomaticChecksEnabled(true)
+            var received: [String] = []
+            fixture.router.setHandler {
+                received.append($0.link.url.lastPathComponent)
+                $0.finish()
+            }
+            if first == "manual" {
+                Task { await fixture.checker.performCheck(trigger: .manual) }
+                try await waitForUpdateCheckerTestCondition { fetcher.requestCount == 1 }
+            }
+            if first == "activation" { fixture.delegate.applicationDidBecomeActive(activation) }
+            try sendURL("https://example.com/first")
+            if first == "link" { fixture.delegate.applicationDidBecomeActive(activation) }
+            try sendURL("http://example.com/second")
+            try await waitForUpdateCheckerTestCondition { fetcher.requestCount == 1 }
+            if first == "manual" {
+                try await waitForUpdateCheckerTestCondition { fixture.checker.inFlightCheckWaiterCount == 3 }
+            }
+            XCTAssertEqual(received, ["first", "second"], first)
+            fetcher.finishAll(updateOutcome(statusCode: 404))
+            try await waitForUpdateCheckerTestCondition { fixture.checker.lastCheckResult == .releaseUnavailable }
+            XCTAssertEqual(fetcher.requestCount, 1, first)
+        }
+    }
+
+    private func nextMainQueueTurn() async {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
     }
 
     func testDockReopenDiscardsWindowOrderBeforeAnUnrelatedFileArrives() throws {
@@ -283,9 +453,14 @@ private final class OpenFilesFixture {
     let repository: BrowserRepository
     let language: AppLanguageStore
     let routing: RoutingPreferencesStore
+    let clock = UpdateCheckerTestClock(Date(timeIntervalSince1970: 1_800_000_000))
+    let checker: UpdateChecker
     let delegate: AppDelegate
 
-    init(panelFocus: LinkPanelFocusController = LinkPanelFocusController()) throws {
+    init(
+        panelFocus: LinkPanelFocusController = LinkPanelFocusController(),
+        fetcher: any UpdateReleaseFetching = StubUpdateReleaseFetcher()
+    ) throws {
         (defaults, cleanup) = makeIsolatedUserDefaults()
         let preferences = BrowserPreferences(userDefaults: defaults)
         try preferences.saveScannedBrowsers([browser], at: Date())
@@ -294,6 +469,9 @@ private final class OpenFilesFixture {
         repository = BrowserRepository(scanner: StubBrowserScanner(result: []), preferences: preferences)
         language = AppLanguageStore(userDefaults: defaults, systemPreferredLanguages: ["en-US"])
         routing = RoutingPreferencesStore(userDefaults: defaults)
+        checker = UpdateChecker(
+            currentVersion: "0.2.0", now: { [clock] in clock.now() }, userDefaults: defaults, releaseFetcher: fetcher
+        )
         let replies = replies
         delegate = AppDelegate(
             browserRepository: repository, routingPreferencesStore: routing,
@@ -303,7 +481,7 @@ private final class OpenFilesFixture {
                 manager: ControlledDefaultBrowserHandlers(), bundleIdentifier: "test.openfiles"
             ),
             urlRouter: router, applicationPresentationController: ApplicationPresentationController(panelFocus: panelFocus),
-            updateChecker: makeTestUpdateChecker(userDefaults: defaults),
+            updateChecker: checker,
             replyToOpenOrPrint: { sender, reply in
                 XCTAssertTrue(sender === NSApplication.shared)
                 replies.values.append(reply)

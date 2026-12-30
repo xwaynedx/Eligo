@@ -155,9 +155,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidBecomeActive(_ notification: Notification) {
         defaultBrowserController.applicationDidBecomeActive()
         browserRepository.refreshInstallations()
-        if updateChecker.shouldAutomaticallyCheckNow {
-            Task { await updateChecker.performCheck(trigger: .automatic) }
-        }
+        scheduleAutomaticUpdateCheckIfDue()
+    }
+
+    private func scheduleAutomaticUpdateCheckIfDue() {
+        guard updateChecker.shouldAutomaticallyCheckNow else { return }
+        Task { [updateChecker] in await updateChecker.performCheck(trigger: .automatic) }
     }
 
     private func installURLHandler() {
@@ -195,7 +198,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let supported = URLRouter.isSupported(link.url)
         if supported { applicationPresentationController.panelFocus.prepareForIncomingLink() }
         urlRouter.route(link)
-        if supported, case let .awaitingUser(context) = urlRouter.phase, context.surface == .ruleEditor {
+        guard supported else { return }
+        // A background or cold Get URL can reach the browser without activating Eligo.
+        if !link.url.isFileURL, link.url.host?.isEmpty == false {
+            scheduleAutomaticUpdateCheckIfDue()
+        }
+        if case let .awaitingUser(context) = urlRouter.phase, context.surface == .ruleEditor {
             menuBarController?.showQueuedLinkFeedback()
         }
     }

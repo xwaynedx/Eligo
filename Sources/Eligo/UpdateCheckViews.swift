@@ -7,7 +7,7 @@ struct AutomaticUpdateCheckToggle: View, AppLocalizing {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Toggle(t("Automatically Check for Updates"), isOn: $isOn)
-            Text(t("When Eligo shows the chooser or a window, it checks GitHub directly for the latest version at most once a day. The request includes no device or usage information. Eligo never downloads or installs updates."))
+            Text(t("Eligo checks GitHub directly for updates at most once a day when you enable this setting, when Eligo becomes active, or when it receives a web link. Requests include no links, device details, or usage data. Eligo never downloads or installs updates."))
                 .font(.caption)
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
