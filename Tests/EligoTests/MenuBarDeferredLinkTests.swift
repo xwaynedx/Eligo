@@ -439,6 +439,39 @@ final class MenuBarDeferredLinkTests: XCTestCase {
         XCTAssertFalse(replacement.canBecomeMain)
     }
 
+    func testDeferredFeedbackWithoutAnIconStaysAtTheTopWithoutAnArrow() async throws {
+        let item = NSStatusItem()
+        let controller = makeController(router: URLRouter(), statusItem: item)
+        defer { controller.confirmationPanel?.orderOut(nil) }
+        let screen = try XCTUnwrap(NSScreen.main).visibleFrame
+        XCTAssertNil(MenuFeedbackAnchor.visible(for: item))
+        let anchor = try XCTUnwrap(MenuFeedbackAnchor.actionFeedback(for: item))
+        XCTAssertFalse(anchor.showsArrow)
+
+        controller.showDeferredLinkFeedback()
+        await nextMainQueueTurn()
+        let panel = try XCTUnwrap(controller.confirmationPanel)
+        XCTAssertEqual(panel.title, "Link still pending — return to it from the Eligo menu")
+        XCTAssertEqual(panel.frame.midX, screen.midX, accuracy: 0.5)
+        XCTAssertEqual(panel.frame.maxY, screen.maxY - 6, accuracy: 0.5)
+        XCTAssertFalse(panel.canBecomeKey)
+        XCTAssertFalse(panel.canBecomeMain)
+        XCTAssertTrue(panel.ignoresMouseEvents)
+
+        let plainFrame = panel.frame
+        let icon = MenuFeedbackAnchor(point: NSPoint(x: screen.minX + 18, y: screen.maxY), screen: screen)
+        panel.position(at: icon)
+        XCTAssertEqual(panel.frame.height, plainFrame.height + 7, accuracy: 0.5)
+        XCTAssertEqual(panel.frame.minX + panel.tipX, icon.point.x, accuracy: 0.5)
+        panel.position(at: anchor)
+        XCTAssertEqual(panel.frame, plainFrame)
+
+        let toggle = try XCTUnwrap(controller.menu.item(withTitle: "Always Show Chooser"))
+        controller.menu.performActionForItem(at: controller.menu.index(of: toggle))
+        XCTAssertFalse(panel.isVisible)
+        XCTAssertEqual(controller.confirmationPanel?.title, "Always Show Chooser is On")
+    }
+
     func testDeferredCopySwitchesLanguage() throws {
         let (defaults, cleanup) = makeIsolatedUserDefaults()
         defer { cleanup() }

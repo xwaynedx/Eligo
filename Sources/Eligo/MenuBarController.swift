@@ -356,9 +356,9 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             deferredFeedbackScheduled = false
-            guard let button = statusItem.button else { return }
             let text = appLanguageStore.text("Link still pending — return to it from the Eligo menu")
             showTransientConfirmation(text)
+            guard let button = statusItem.button else { return }
             NSAccessibility.post(element: button, notification: .announcementRequested,
                                  userInfo: [.announcement: text, .priority: NSAccessibilityPriorityLevel.high.rawValue])
         }
@@ -382,12 +382,13 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
     @discardableResult
     private func showTransientConfirmation(_ text: String) -> Bool {
-        guard let anchor = MenuFeedbackAnchor.current(for: statusItem) else { return false }
+        guard let anchor = MenuFeedbackAnchor.actionFeedback(for: statusItem) else { return false }
         dismissConfirmation()
         let panel = MenuFeedbackPanel(text: text, anchor: anchor)
         confirmationPanel = panel
         panel.orderFrontRegardless()
         dismissAfter(1.4, panel: panel)
+        checkAnchorAfter(0.25)
         return panel.isVisible
     }
 
@@ -411,6 +412,15 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     private func refreshReminder() {
+        // The status item can move after the action changes its image.
+        // Reposition the current feedback without restarting its timer.
+        if let panel = confirmationPanel, panel.reminder == nil {
+            if let anchor = MenuFeedbackAnchor.actionFeedback(for: statusItem) {
+                panel.position(at: anchor)
+            }
+            checkAnchorAfter(0.25)
+            return
+        }
         let pending = updateChecker.pendingAutomaticReminder
         let showing = confirmationPanel?.reminder
         guard pending != nil || showing != nil else { return }
@@ -423,8 +433,6 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         if let showing, showing != updateChecker.knownUpdate || (awaitingVisibility != nil && pending != showing) {
             dismissConfirmation()
         }
-        if let panel = confirmationPanel, panel.reminder == nil { return }
-
         // AppKit can hide or move a status item without changing the screen
         // configuration. Track only a pending or displayed reminder.
         guard let anchor = visibleAnchor(statusItem), let button = statusItem.button else {
