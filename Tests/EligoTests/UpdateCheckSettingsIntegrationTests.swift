@@ -297,12 +297,12 @@ final class UpdateCheckSettingsIntegrationTests: XCTestCase {
         // The real settings control re-renders when the language changes.
         language.select(.simplifiedChinese)
         _ = try await control("自动检查更新", in: contentView, role: "AXCheckBox")
-        _ = try await element(
-            "每天最多一次直接向 GitHub 查询最新版本号，请求里不带设备或使用信息。Eligo 显示选择器或窗口时检查，不下载也不安装。",
-            in: contentView
-        )
+        let chineseExplanation = "启用此项时、Eligo 被激活或收到网页链接时，Eligo 会直接向 GitHub 检查更新，每天最多一次。请求不含链接、设备信息或使用数据。Eligo 不下载也不安装更新。"
+        let englishExplanation = "Eligo checks GitHub directly for updates at most once a day when you enable this setting, when Eligo becomes active, or when it receives a web link. Requests include no links, device details, or usage data. Eligo never downloads or installs updates."
+        _ = try await element(chineseExplanation, in: contentView)
         language.select(.english)
         _ = try await control("Automatically Check for Updates", in: contentView, role: "AXCheckBox")
+        _ = try await element(englishExplanation, in: contentView)
         window.close()
 
         // This user's only choices so far were made in the real General settings window.
@@ -318,9 +318,11 @@ final class UpdateCheckSettingsIntegrationTests: XCTestCase {
         let finalStep = try await showFinalStep(guide)
         let guideToggle = try await control("Automatically Check for Updates", in: finalStep, role: "AXCheckBox")
         XCTAssertEqual((a11yValue(of: guideToggle) as? NSNumber)?.boolValue, false)
+        _ = try await element(englishExplanation, in: finalStep)
         language.select(.simplifiedChinese)
         let translated = try await control("自动检查更新", in: finalStep, role: "AXCheckBox")
         XCTAssertEqual((a11yValue(of: translated) as? NSNumber)?.boolValue, false)
+        _ = try await element(chineseExplanation, in: finalStep)
         XCTAssertEqual(fetcher.requestCount, 1)
     }
 

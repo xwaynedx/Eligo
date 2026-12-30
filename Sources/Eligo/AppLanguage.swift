@@ -151,7 +151,7 @@ final class AppLanguageStore: ObservableObject {
         "Go to Download Page": "前往下载页",
         "Checking for Updates…": "正在检查更新…",
         "Automatically Check for Updates": "自动检查更新",
-        "When Eligo shows the chooser or a window, it checks GitHub directly for the latest version at most once a day. The request includes no device or usage information. Eligo never downloads or installs updates.": "每天最多一次直接向 GitHub 查询最新版本号，请求里不带设备或使用信息。Eligo 显示选择器或窗口时检查，不下载也不安装。",
+        "Eligo checks GitHub directly for updates at most once a day when you enable this setting, when Eligo becomes active, or when it receives a web link. Requests include no links, device details, or usage data. Eligo never downloads or installs updates.": "启用此项时、Eligo 被激活或收到网页链接时，Eligo 会直接向 GitHub 检查更新，每天最多一次。请求不含链接、设备信息或使用数据。Eligo 不下载也不安装更新。",
         "Eligo is up to date": "已是最新版本",
         "Update available: %@": "发现新版本 %@",
         "No release information available": "暂无可用发布信息",
