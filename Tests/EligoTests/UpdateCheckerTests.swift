@@ -6,6 +6,137 @@ import XCTest
 final class UpdateCheckerTests: XCTestCase {
     private let startDate = Date(timeIntervalSince1970: 1_800_000_000)
 
+    func testReminderHistorySurvivesRelaunchWithdrawalAndEquivalentTags() async throws {
+        let fixture = makeFixture()
+        defer { fixture.cleanup() }
+        let clock = fixture.clock
+        let fetcher = fixture.fetcher
+        func reload() -> UpdateChecker {
+            UpdateChecker(currentVersion: "0.3", now: { clock.now() }, userDefaults: fixture.userDefaults,
+                          releaseFetcher: fetcher)
+        }
+        func discover(_ tag: String, on checker: UpdateChecker) async throws {
+            clock.advance(by: UpdateChecker.automaticCheckInterval + 1)
+            fetcher.enqueue(updateOutcome(statusCode: 200, body: try validReleaseBody(tag: tag)))
+            let result = try await performUpdateCheckerCheck(on: checker, trigger: .automatic)
+            XCTAssertEqual(result, .updateAvailable)
+        }
+        fixture.checker.setAutomaticChecksEnabled(true)
+        try await discover("v0.5", on: fixture.checker)
+        XCTAssertEqual(fixture.checker.pendingAutomaticReminder?.tag, "v0.5")
+
+        // The pre-reminder format has a known release but no reminder history.
+        let restored = reload()
+        XCTAssertTrue(restored.automaticChecksEnabled)
+        XCTAssertEqual(restored.knownUpdate?.tag, "v0.5")
+        XCTAssertNil(restored.pendingAutomaticReminder)
+        _ = try await performUpdateCheckerCheck(on: restored, trigger: .automatic)
+        XCTAssertEqual(fetcher.requestCount, 1)
+        XCTAssertNil(restored.pendingAutomaticReminder)
+        try await discover("v0.5", on: restored)
+        restored.acknowledgeUpdate(try XCTUnwrap(restored.pendingAutomaticReminder))
+        XCTAssertNil(restored.pendingAutomaticReminder)
+
+        let nextLaunch = reload()
+        try await discover("v0.5.0", on: nextLaunch)
+        XCTAssertNil(nextLaunch.pendingAutomaticReminder)
+        try await discover("v0.6", on: nextLaunch)
+        XCTAssertEqual(nextLaunch.pendingAutomaticReminder?.tag, "v0.6")
+        nextLaunch.acknowledgeUpdate(try XCTUnwrap(nextLaunch.pendingAutomaticReminder))
+        fetcher.enqueue(updateOutcome(statusCode: 404))
+        _ = try await performUpdateCheckerCheck(on: nextLaunch, trigger: .manual)
+        XCTAssertNil(nextLaunch.knownUpdate)
+        let afterWithdrawal = reload()
+        for tag in ["v0.5", "v0.6.0"] {
+            try await discover(tag, on: afterWithdrawal)
+            XCTAssertNil(afterWithdrawal.pendingAutomaticReminder)
+        }
+    }
+
+    func testReminderWaitEndsWhenDisabledOrReleaseDisappears() async throws {
+        let fixture = makeFixture()
+        defer { fixture.cleanup() }
+        let checker = fixture.checker
+        let available = updateOutcome(statusCode: 200, body: try validReleaseBody(tag: "v0.5"))
+        checker.setAutomaticChecksEnabled(true)
+        fixture.fetcher.enqueue(available)
+        _ = try await performUpdateCheckerCheck(on: checker, trigger: .automatic)
+        XCTAssertNotNil(checker.pendingAutomaticReminder)
+        checker.setAutomaticChecksEnabled(false)
+        checker.setAutomaticChecksEnabled(true)
+        _ = try await performUpdateCheckerCheck(on: checker, trigger: .automatic)
+        XCTAssertNil(checker.pendingAutomaticReminder)
+        XCTAssertEqual(fixture.fetcher.requestCount, 1)
+
+        fixture.clock.advance(by: UpdateChecker.automaticCheckInterval + 1)
+        fixture.fetcher.enqueue(available)
+        _ = try await performUpdateCheckerCheck(on: checker, trigger: .automatic)
+        XCTAssertNotNil(checker.pendingAutomaticReminder)
+        fixture.fetcher.enqueue(updateOutcome(statusCode: 200, body: try validReleaseBody(tag: "v0.5", assets: [])))
+        _ = try await performUpdateCheckerCheck(on: checker, trigger: .manual)
+        XCTAssertNil(checker.pendingAutomaticReminder)
+        XCTAssertNil(checker.knownUpdate)
+    }
+
+    func testReminderRequiresAnActualAutomaticResultAndAnUnseenVersion() async throws {
+        let fixture = makeFixture()
+        defer { fixture.cleanup() }
+        let checker = fixture.checker
+        let available = updateOutcome(statusCode: 200, body: try validReleaseBody(tag: "v0.5"))
+        fixture.fetcher.enqueue(available)
+        await checker.checkManually { result in
+            XCTAssertEqual(result, .updateAvailable)
+            return true
+        }
+        checker.setAutomaticChecksEnabled(true)
+        for outcome in [
+            available, .transportFailure(.timeout), .transportFailure(.cancelled),
+            updateOutcome(statusCode: 429, headers: ["Retry-After": "60"]), updateOutcome(statusCode: 404),
+            updateOutcome(statusCode: 200, body: try validReleaseBody(tag: "v0.3"))
+        ] {
+            fixture.clock.advance(by: UpdateChecker.automaticCheckInterval + 1)
+            fixture.fetcher.enqueue(outcome)
+            _ = try await performUpdateCheckerCheck(on: checker, trigger: .automatic)
+            XCTAssertNil(checker.pendingAutomaticReminder)
+        }
+        XCTAssertEqual(fixture.fetcher.requestCount, 7)
+    }
+
+    func testReminderWhenManualAndAutomaticChecksShareARequest() async throws {
+        for manualFirst in [false, true] {
+            for presented in [false, true] {
+                let fixture = makeControlledFixture()
+                defer { fixture.cleanup() }
+                let checker = fixture.checker
+                checker.setAutomaticChecksEnabled(true)
+                let available = updateOutcome(statusCode: 200, body: try validReleaseBody(tag: "v0.5"))
+                defer { fixture.fetcher.finishAll(available) }
+                func start(manual: Bool) -> Task<Void, Never> {
+                    Task { @MainActor in
+                        if manual {
+                            await checker.checkManually { result in
+                                XCTAssertEqual(result, .updateAvailable)
+                                XCTAssertNil(checker.pendingAutomaticReminder)
+                                return presented
+                            }
+                        } else {
+                            await checker.performCheck(trigger: .automatic)
+                        }
+                    }
+                }
+                let first = start(manual: manualFirst)
+                try await waitForUpdateCheckerTestCondition { fixture.fetcher.requestCount == 1 }
+                let second = start(manual: !manualFirst)
+                try await waitForUpdateCheckerTestCondition { checker.inFlightCheckWaiterCount == 2 }
+                fixture.fetcher.finishAll(available)
+                try await awaitUpdateCheckerTaskResult(first)
+                try await awaitUpdateCheckerTaskResult(second)
+                XCTAssertEqual(fixture.fetcher.requestCount, 1)
+                XCTAssertEqual(checker.pendingAutomaticReminder?.tag, presented ? nil : "v0.5")
+            }
+        }
+    }
+
     func testFailureOutcomesPreserveKnownUpdate() async throws {
         let invalidJSONOutcome = updateOutcome(statusCode: 200, body: Data("not json".utf8))
         let invalidTagBody = try validReleaseBody(tag: "not-a-version")
@@ -671,8 +802,8 @@ final class UpdateCheckerTests: XCTestCase {
 
     func testWaiterCancelledBeforeRegistrationKeepsCancellationAfterFinish() async throws {
         let sharedCheck = SharedUpdateCheck()
-        let cancelledID = try XCTUnwrap(sharedCheck.addWaiter())
-        let continuingID = try XCTUnwrap(sharedCheck.addWaiter())
+        let cancelledID = try XCTUnwrap(sharedCheck.addWaiter(trigger: .manual))
+        let continuingID = try XCTUnwrap(sharedCheck.addWaiter(trigger: .automatic))
 
         sharedCheck.cancelWaiter(cancelledID)
         sharedCheck.finish(.updateAvailable)
@@ -685,7 +816,7 @@ final class UpdateCheckerTests: XCTestCase {
 
     func testWaiterCancelledAfterFinishBeforeRegistrationReceivesFinishedResult() async throws {
         let sharedCheck = SharedUpdateCheck()
-        let waiterID = try XCTUnwrap(sharedCheck.addWaiter())
+        let waiterID = try XCTUnwrap(sharedCheck.addWaiter(trigger: .manual))
 
         sharedCheck.finish(.updateAvailable)
         sharedCheck.cancelWaiter(waiterID)

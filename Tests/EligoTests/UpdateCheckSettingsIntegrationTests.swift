@@ -360,6 +360,8 @@ final class UpdateCheckSettingsIntegrationTests: XCTestCase {
             appLanguageStore: language,
             updateChecker: checker,
             router: URLRouter(), activator: ImmediateTestActivator(),
+            // Keep the menu from consuming a reminder the window failed to acknowledge.
+            visibleAnchor: { _ in nil },
             urlOpener: { _ in },
             onQuit: {}
         )
@@ -446,6 +448,61 @@ final class UpdateCheckSettingsIntegrationTests: XCTestCase {
             _ = try await control("前往下载页", in: view)
         }
         XCTAssertNotNil(menu.item(withTitle: "发现新版本（0.5.0）…"))
+
+        // Each window independently acknowledges the version it shows. An
+        // automatic request a day later still refreshes the menu silently.
+        for (index, view) in [aboutView, contentView].enumerated() {
+            let host = try XCTUnwrap(view.window)
+            host.orderFrontRegardless()
+            try await waitForUpdateCheckerTestCondition { LinkPanel.isOnScreen(host) }
+            let version = "0.\(6 + index).0"
+            let release = updateOutcome(statusCode: 200, body: try validReleaseBody(tag: "v" + version))
+            a11yPress(try await control("检查更新", in: view))
+            try await waitForUpdateCheckerTestCondition { fetcher.requestCount == 4 + index * 2 }
+            fetcher.finishAll(release)
+            _ = try await element("发现新版本 " + version, in: view)
+            clock.advance(by: UpdateChecker.automaticCheckInterval + 1)
+            let automatic = Task { await checker.performCheck(trigger: .automatic) }
+            try await waitForUpdateCheckerTestCondition { fetcher.requestCount == 5 + index * 2 }
+            fetcher.finishAll(release)
+            let result = try await awaitUpdateCheckerTaskResult(automatic)
+            XCTAssertEqual(result, .updateAvailable)
+            XCTAssertNil(checker.pendingAutomaticReminder)
+            XCTAssertNotNil(menu.item(withTitle: "发现新版本（\(version)）…"))
+        }
+    }
+
+    func testClosingAboutBeforeSharedCheckReturnsPreservesAutomaticReminder() async throws {
+        let restore = enableAccessibility()
+        defer { restore() }
+        let (defaults, cleanup) = makeIsolatedUserDefaults()
+        defer { cleanup() }
+        let fetcher = ControlledUpdateReleaseFetcher()
+        let release = updateOutcome(statusCode: 200, body: try validReleaseBody(tag: "v0.5.0"))
+        defer { fetcher.finishAll(release) }
+        let checker = UpdateChecker(currentVersion: "0.2.0", userDefaults: defaults, releaseFetcher: fetcher)
+        checker.setAutomaticChecksEnabled(true)
+        let about = AboutWindowController(
+            appLanguageStore: AppLanguageStore(userDefaults: defaults, systemPreferredLanguages: ["en-US"]),
+            updateChecker: checker, applicationPresentationController: ApplicationPresentationController()
+        )
+        about.show()
+        let window = try XCTUnwrap(about.window)
+        defer { window.close() }
+        let view = try XCTUnwrap(window.contentView)
+        try await waitForUpdateCheckerTestCondition { LinkPanel.isOnScreen(window) }
+        a11yPress(try await control("Check for Updates", in: view))
+        try await waitForUpdateCheckerTestCondition { fetcher.requestCount == 1 }
+        let automatic = Task { await checker.performCheck(trigger: .automatic) }
+        try await waitForUpdateCheckerTestCondition { checker.inFlightCheckWaiterCount == 2 }
+
+        window.close()
+        try await waitForUpdateCheckerTestCondition { !window.isVisible }
+        fetcher.finishAll(release)
+        let result = try await awaitUpdateCheckerTaskResult(automatic)
+        XCTAssertEqual(result, .updateAvailable)
+        try await waitForUpdateCheckerTestCondition { checker.pendingAutomaticReminder?.tag == "v0.5.0" }
+        XCTAssertEqual(fetcher.requestCount, 1)
     }
 
     func testDownloadButtonOpensPersistedReleaseThroughSystemLinkAction() async throws {

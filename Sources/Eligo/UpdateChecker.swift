@@ -1,6 +1,10 @@
 import Combine
 import Foundation
 
+private extension ReleaseVersion {
+    var reminderKey: String { "\(major).\(minor).\(patch)" }
+}
+
 struct KnownUpdate: Equatable, Codable, Sendable {
     let tag: String
     let releasePageURL: URL
@@ -165,6 +169,7 @@ private final class GitHubReleaseSessionDelegate: NSObject, URLSessionTaskDelega
 
 final class SharedUpdateCheck: @unchecked Sendable {
     private struct WaiterState {
+        let trigger: UpdateCheckTrigger
         var continuation: CheckedContinuation<UpdateCheckResult, Never>?
         var isCancelled = false
     }
@@ -205,11 +210,15 @@ final class SharedUpdateCheck: @unchecked Sendable {
         }
     }
 
-    func addWaiter() -> UUID? {
+    var hasAutomaticWaiter: Bool {
+        lock.withLock { waiters.values.contains { !$0.isCancelled && $0.trigger == .automatic } }
+    }
+
+    func addWaiter(trigger: UpdateCheckTrigger) -> UUID? {
         lock.withLock {
             guard result == nil, !cancellationRequested else { return nil }
             let id = UUID()
-            waiters[id] = WaiterState()
+            waiters[id] = WaiterState(trigger: trigger)
             return id
         }
     }
@@ -344,6 +353,7 @@ final class UpdateChecker: ObservableObject {
         var lastAutomaticCheckAttemptAt: Date?
         var rateLimitUntil: Date?
         var knownUpdate: KnownUpdate?
+        var remindedVersions: Set<String> = []
         var knownUpdateWasCorrupted = false
 
         enum CodingKeys: String, CodingKey {
@@ -352,6 +362,7 @@ final class UpdateChecker: ObservableObject {
             case lastAutomaticCheckAttemptAt
             case rateLimitUntil
             case knownUpdate
+            case remindedVersions
         }
 
         init() {}
@@ -362,6 +373,7 @@ final class UpdateChecker: ObservableObject {
             hasUserMadeAutomaticCheckChoice = try container.decode(Bool.self, forKey: .hasUserMadeAutomaticCheckChoice)
             lastAutomaticCheckAttemptAt = try container.decodeIfPresent(Date.self, forKey: .lastAutomaticCheckAttemptAt)
             rateLimitUntil = try container.decodeIfPresent(Date.self, forKey: .rateLimitUntil)
+            remindedVersions = (try? container.decode(Set<String>.self, forKey: .remindedVersions)) ?? []
             do {
                 if let storedKnownUpdate = try container.decodeIfPresent(PersistedKnownUpdate.self, forKey: .knownUpdate) {
                     if let validKnownUpdate = storedKnownUpdate.validatedKnownUpdate() {
@@ -385,6 +397,9 @@ final class UpdateChecker: ObservableObject {
             try container.encode(hasUserMadeAutomaticCheckChoice, forKey: .hasUserMadeAutomaticCheckChoice)
             try container.encodeIfPresent(lastAutomaticCheckAttemptAt, forKey: .lastAutomaticCheckAttemptAt)
             try container.encodeIfPresent(rateLimitUntil, forKey: .rateLimitUntil)
+            if !remindedVersions.isEmpty {
+                try container.encode(remindedVersions.sorted(), forKey: .remindedVersions)
+            }
             if let knownUpdate {
                 let storedKnownUpdate = PersistedKnownUpdate(
                     tag: knownUpdate.tag,
@@ -399,6 +414,7 @@ final class UpdateChecker: ObservableObject {
     @Published private(set) var lastCheckResult: UpdateCheckResult
     @Published private(set) var automaticChecksEnabled: Bool
     @Published private(set) var hasUserMadeAutomaticCheckChoice: Bool
+    @Published private(set) var pendingAutomaticReminder: KnownUpdate?
 
     private let currentVersion: String
     private let now: @Sendable () -> Date
@@ -407,6 +423,8 @@ final class UpdateChecker: ObservableObject {
     private let releaseFetcher: any UpdateReleaseFetching
     private var persistedState: PersistedState
     private var inFlightCheck: SharedUpdateCheck?
+    private var automaticReminderCandidate: KnownUpdate?
+    private var manualChecksInProgress = 0
 
     init(
         currentVersion: String = AppMetadata.version,
@@ -492,6 +510,10 @@ final class UpdateChecker: ObservableObject {
         guard automaticChecksEnabled != enabled else { return }
         automaticChecksEnabled = enabled
         persistedState.automaticChecksEnabled = enabled
+        if !enabled {
+            automaticReminderCandidate = nil
+            refreshReminder()
+        }
         persistState()
     }
 
@@ -515,10 +537,39 @@ final class UpdateChecker: ObservableObject {
         Task { await performCheck(trigger: .automatic) }
     }
 
+    func checkManually(presentResult: (UpdateCheckResult) -> Bool) async {
+        // A shared request can finish before any of its UI callers resume.
+        // Give every manual caller a chance to present the result first.
+        manualChecksInProgress += 1
+        refreshReminder()
+        let result = await performCheck(trigger: .manual)
+        if presentResult(result), result == .updateAvailable, let knownUpdate {
+            acknowledgeUpdate(knownUpdate)
+        }
+        manualChecksInProgress -= 1
+        refreshReminder()
+    }
+
+    func acknowledgeUpdate(_ update: KnownUpdate) {
+        guard let version = ReleaseVersion(tag: update.tag) else { return }
+        if let candidate = automaticReminderCandidate, ReleaseVersion(tag: candidate.tag) == version {
+            automaticReminderCandidate = nil
+            refreshReminder()
+        }
+        if persistedState.remindedVersions.insert(version.reminderKey).inserted {
+            persistState()
+        }
+    }
+
+    private func refreshReminder() {
+        let next = manualChecksInProgress == 0 ? automaticReminderCandidate : nil
+        if pendingAutomaticReminder != next { pendingAutomaticReminder = next }
+    }
+
     @discardableResult
     func performCheck(trigger: UpdateCheckTrigger) async -> UpdateCheckResult {
         if let inFlightCheck,
-           let waiterID = inFlightCheck.addWaiter() {
+           let waiterID = inFlightCheck.addWaiter(trigger: trigger) {
             return await waitForInFlight(inFlightCheck, waiterID: waiterID)
         }
 
@@ -559,7 +610,7 @@ final class UpdateChecker: ObservableObject {
         }
         sharedCheck.setOperation(task)
         inFlightCheck = sharedCheck
-        guard let waiterID = sharedCheck.addWaiter() else { return .failure(.cancelled) }
+        guard let waiterID = sharedCheck.addWaiter(trigger: trigger) else { return .failure(.cancelled) }
         return await waitForInFlight(sharedCheck, waiterID: waiterID)
     }
 
@@ -590,6 +641,16 @@ final class UpdateChecker: ObservableObject {
         guard inFlightCheck === check else { return }
         inFlightCheck = nil
         lastCheckResult = result
+        if result == .updateAvailable, let knownUpdate, let version = ReleaseVersion(tag: knownUpdate.tag) {
+            let previous = automaticReminderCandidate.flatMap { ReleaseVersion(tag: $0.tag) }
+            if automaticChecksEnabled, check.hasAutomaticWaiter || previous == version,
+               !persistedState.remindedVersions.contains(version.reminderKey) {
+                automaticReminderCandidate = knownUpdate
+            } else {
+                automaticReminderCandidate = nil
+            }
+            refreshReminder()
+        }
     }
 
     private func activeRateLimit(at date: Date) -> Date? {
@@ -708,6 +769,8 @@ final class UpdateChecker: ObservableObject {
 
     private func clearKnownUpdate() {
         guard knownUpdate != nil || persistedState.knownUpdate != nil else { return }
+        automaticReminderCandidate = nil
+        refreshReminder()
         knownUpdate = nil
         persistedState.knownUpdate = nil
         persistState()

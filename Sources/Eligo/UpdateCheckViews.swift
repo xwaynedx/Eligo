@@ -1,3 +1,4 @@
+import AppKit
 import SwiftUI
 
 struct AutomaticUpdateCheckToggle: View, AppLocalizing {
@@ -21,6 +22,7 @@ struct UpdateCheckControls: View, AppLocalizing {
     @ObservedObject var updateChecker: UpdateChecker
     var alignment: HorizontalAlignment = .center
     @Environment(\.openURL) private var openURL
+    @State private var resultHost = UpdateResultAnchor.Host()
 
     var body: some View {
         let result = updateChecker.lastCheckResult
@@ -44,16 +46,24 @@ struct UpdateCheckControls: View, AppLocalizing {
 
             HStack(spacing: 10) {
                 Button(t(checking ? "Checking for Updates…" : "Check for Updates")) {
-                    Task { await updateChecker.performCheck(trigger: .manual) }
+                    Task {
+                        await updateChecker.checkManually { _ in resultHost.isVisible }
+                    }
                 }
                 .disabled(checking)
 
                 if let update = updateChecker.knownUpdate {
                     Button(t("Go to Download Page")) {
+                        updateChecker.acknowledgeUpdate(update)
                         openURL(update.releasePageURL)
                     }
                 }
             }
+        }
+        .background {
+            UpdateResultAnchor(host: resultHost)
+                .allowsHitTesting(false)
+                .accessibilityHidden(true)
         }
     }
 
@@ -67,6 +77,29 @@ struct UpdateCheckControls: View, AppLocalizing {
                 .fixedSize(horizontal: false, vertical: true)
         }
     }
+}
+
+// A retained window can keep its SwiftUI hierarchy mounted after it closes.
+// Check the initiating controls' own window when the request finishes.
+private struct UpdateResultAnchor: NSViewRepresentable {
+    @MainActor final class Host {
+        weak var view: NSView?
+
+        var isVisible: Bool {
+            guard let view, !view.isHiddenOrHasHiddenAncestor, let window = view.window else { return false }
+            return !window.isMiniaturized && LinkPanel.isOnScreen(window)
+        }
+    }
+
+    let host: Host
+
+    func makeNSView(context: Context) -> NSView {
+        let view = NSView()
+        host.view = view
+        return view
+    }
+
+    func updateNSView(_ nsView: NSView, context: Context) {}
 }
 
 extension AppLanguageStore {
