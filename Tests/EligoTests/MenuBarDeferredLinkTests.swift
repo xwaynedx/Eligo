@@ -459,12 +459,24 @@ final class MenuBarDeferredLinkTests: XCTestCase {
         XCTAssertTrue(panel.ignoresMouseEvents)
 
         let plainFrame = panel.frame
+        let content = try XCTUnwrap(panel.contentView)
+        let message = try XCTUnwrap(content.subviews.compactMap { $0 as? NSTextField }.first)
+        func assertMessageCenteredInBody() {
+            content.layoutSubtreeIfNeeded()
+            let rect = content.convert(message.alignmentRect(forFrame: message.frame), to: nil)
+            XCTAssertEqual(message.alignment, .center)
+            XCTAssertEqual(rect.midX, plainFrame.width / 2, accuracy: 0.5)
+            XCTAssertEqual(rect.midY, plainFrame.height / 2, accuracy: 0.5)
+        }
+        assertMessageCenteredInBody()
         let icon = MenuFeedbackAnchor(point: NSPoint(x: screen.minX + 18, y: screen.maxY), screen: screen)
         panel.position(at: icon)
         XCTAssertEqual(panel.frame.height, plainFrame.height + 7, accuracy: 0.5)
         XCTAssertEqual(panel.frame.minX + panel.tipX, icon.point.x, accuracy: 0.5)
+        assertMessageCenteredInBody()
         panel.position(at: anchor)
         XCTAssertEqual(panel.frame, plainFrame)
+        assertMessageCenteredInBody()
 
         let toggle = try XCTUnwrap(controller.menu.item(withTitle: "Always Show Chooser"))
         controller.menu.performActionForItem(at: controller.menu.index(of: toggle))

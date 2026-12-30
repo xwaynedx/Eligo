@@ -104,7 +104,8 @@ private struct UpdateResultAnchor: NSViewRepresentable {
 
 extension AppLanguageStore {
     func updateCheckResultMessage(
-        for result: UpdateCheckResult, knownUpdate: KnownUpdate?, now: Date = Date()
+        for result: UpdateCheckResult, knownUpdate: KnownUpdate?, now: Date = Date(),
+        forMenuFeedback: Bool = false
     ) -> String? {
         switch result {
         case .idle, .checking:
@@ -123,9 +124,14 @@ extension AppLanguageStore {
             guard retryAt > now else {
                 return text("Too many requests. Try again now.")
             }
-            return text("Too many requests. Try again later.")
+            let message = text("Too many requests. Try again later.")
+            return forMenuFeedback ? message.replacingOccurrences(of: ". ", with: ".\n") : message
         case let .failure(failure):
-            return format("Could not check for updates: %@", updateCheckFailureMessage(failure))
+            var reason = updateCheckFailureMessage(failure)
+            if forMenuFeedback, language == .simplifiedChinese, case .unexpectedHTTPStatus = failure {
+                reason = "\n" + reason
+            }
+            return format("Could not check for updates: %@", reason)
         }
     }
 

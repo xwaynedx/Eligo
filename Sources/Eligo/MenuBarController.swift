@@ -301,7 +301,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         Task {
             await updateChecker.checkManually { [self] result in
                 guard let text = appLanguageStore.updateCheckResultMessage(
-                    for: result, knownUpdate: updateChecker.knownUpdate
+                    for: result, knownUpdate: updateChecker.knownUpdate, forMenuFeedback: true
                 ) else { return false }
                 return showTransientConfirmation(text)
             }
