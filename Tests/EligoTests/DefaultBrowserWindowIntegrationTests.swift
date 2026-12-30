@@ -48,6 +48,25 @@ final class DefaultBrowserWindowIntegrationTests: XCTestCase {
         }
     }
 
+    func testWelcomeGuideCentersOnFirstLaunchAndMenuReopen() throws {
+        let fixture = try DefaultBrowserWindowFixture()
+        defer { fixture.cleanup() }
+        let welcome = fixture.welcome
+
+        for userInitiated in [false, true] {
+            let phase = userInitiated ? "menu reopen" : "first launch"
+            welcome.show(userInitiated: userInitiated)
+            let window = try XCTUnwrap(welcome.window)
+            try XCTUnwrap(window.contentView).layoutSubtreeIfNeeded()
+            let visibleFrame = try XCTUnwrap(window.screen).visibleFrame
+            let frame = window.frame
+            XCTAssertEqual(frame.width, 640, accuracy: 1, phase)
+            XCTAssertEqual(frame.midX, visibleFrame.midX, accuracy: 1, phase)
+            XCTAssertTrue(visibleFrame.contains(frame), "\(phase): \(frame) outside \(visibleFrame)")
+            window.close()
+        }
+    }
+
     func testWindowsShareFactsAndOnePollingChainAcrossRebuildCloseAndReopen() throws {
         let fixture = try DefaultBrowserWindowFixture()
         defer { fixture.cleanup() }
