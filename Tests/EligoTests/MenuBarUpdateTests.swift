@@ -12,6 +12,8 @@ final class MenuBarUpdateTests: XCTestCase {
     private func makeController(
         checker: UpdateChecker,
         language: AppLanguageStore? = nil,
+        router: URLRouter = URLRouter(),
+        visibleAnchor: @escaping @MainActor (NSStatusItem) -> MenuFeedbackAnchor? = MenuFeedbackAnchor.visible(for:),
         urlOpener: ((URL) -> Void)? = nil
     ) -> MenuBarController {
         MenuBarController(
@@ -20,7 +22,8 @@ final class MenuBarUpdateTests: XCTestCase {
             routingPreferencesStore: makeIsolatedRoutingPreferencesStore(),
             appLanguageStore: language ?? makeEnglishAppLanguageStore(),
             updateChecker: checker,
-            router: URLRouter(), activator: ImmediateTestActivator(),
+            router: router, activator: ImmediateTestActivator(),
+            visibleAnchor: visibleAnchor,
             urlOpener: urlOpener ?? { _ in },
             onQuit: {}
         )
@@ -51,6 +54,12 @@ final class MenuBarUpdateTests: XCTestCase {
 
     private func clickItem(_ menu: NSMenu, _ item: NSMenuItem) {
         menu.performActionForItem(at: menu.index(of: item))
+    }
+
+    private func nextMainQueueTurn() async {
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.async { continuation.resume() }
+        }
     }
 
     private func feedbackText(_ controller: MenuBarController) -> String? {
@@ -202,19 +211,96 @@ final class MenuBarUpdateTests: XCTestCase {
         )
         let controller = makeController(checker: restored)
         XCTAssertNotNil(controller.menu.item(withTitle: "Update Available: 0.5.0…"))
+        XCTAssertNil(restored.pendingAutomaticReminder)
+        XCTAssertNil(controller.confirmationPanel)
     }
 
-    func testAutomaticCheckShowsNoPanel() async throws {
+    func testUpdateAvailableItemAppearsBeforeReminderWhileMenuAndLinkQueueAreBusy() async throws {
         let (checker, _, cleanup) = makeChecker(outcomes: [try updateAvailableOutcome()])
         defer { cleanup() }
-        let controller = makeController(checker: checker)
+        let screen = try XCTUnwrap(NSScreen.main).frame
+        let anchor = MenuFeedbackAnchor(point: NSPoint(x: screen.midX, y: screen.maxY - 30), screen: screen)
+        let router = URLRouter()
+        var request: RoutingRequest?
+        router.setHandler { request = $0 }
+        var anchorQueries = 0
+        let controller = makeController(checker: checker, router: router, visibleAnchor: { _ in
+            anchorQueries += 1
+            return anchor
+        })
+        defer { controller.confirmationPanel?.orderOut(nil) }
+        controller.menuWillOpen(controller.menu)
         checker.setAutomaticChecksEnabled(true)
         _ = try await performUpdateCheckerCheck(on: checker, trigger: .automatic)
         XCTAssertEqual(checker.lastCheckResult, .updateAvailable)
-        try await waitForUpdateCheckerTestCondition {
-            controller.menu.item(withTitle: "Update Available: 0.5.0…") != nil
-        }
+        await nextMainQueueTurn()
+        XCTAssertNotNil(controller.menu.item(withTitle: "Update Available: 0.5.0…"))
+        XCTAssertEqual(checker.pendingAutomaticReminder?.tag, "v0.5.0")
         XCTAssertNil(controller.confirmationPanel)
+
+        let link = IncomingLink(url: URL(string: "https://example.com/")!)
+        router.route(link)
+        router.route(link)
+        controller.menuDidClose(controller.menu)
+        await nextMainQueueTurn()
+        XCTAssertNil(controller.confirmationPanel)
+        try XCTUnwrap(request).finish()
+        await nextMainQueueTurn()
+        XCTAssertTrue(try XCTUnwrap(request).isQueueContinuation)
+        XCTAssertNil(controller.confirmationPanel)
+        router.deferLink(link)
+        controller.showDeferredLinkFeedback()
+        try XCTUnwrap(request).finish()
+        await nextMainQueueTurn()
+        XCTAssertEqual(feedbackText(controller), "Link still pending — return to it from the Eligo menu")
+        XCTAssertEqual(anchorQueries, 0, "Do not order a reminder even briefly before deferred feedback")
+        try await waitForUpdateCheckerTestCondition({
+            self.feedbackText(controller) == "Update available: 0.5.0" && checker.pendingAutomaticReminder == nil
+        }, timeout: 5)
+        let panel = try XCTUnwrap(controller.confirmationPanel)
+        XCTAssertTrue(panel.styleMask.contains(.nonactivatingPanel))
+        XCTAssertFalse(panel.canBecomeKey)
+        XCTAssertFalse(panel.canBecomeMain)
+        XCTAssertTrue(panel.ignoresMouseEvents)
+        XCTAssertNotNil((panel.contentView as? NSVisualEffectView)?.maskImage)
+        XCTAssertEqual(panel.frame.minX + panel.tipX, anchor.point.x, accuracy: 0.5)
+        clickItem(controller.menu, try XCTUnwrap(controller.menu.item(withTitle: "Always Show Chooser")))
+        XCTAssertFalse(panel.isVisible)
+        XCTAssertEqual(feedbackText(controller), "Always Show Chooser is On")
+        XCTAssertNil(checker.pendingAutomaticReminder)
+    }
+
+    func testAutomaticCheckWaitsForHiddenIconAndOpeningTheDownloadCancelsReminder() async throws {
+        let (checker, fetcher, cleanup) = makeChecker(outcomes: [try updateAvailableOutcome()])
+        defer { cleanup() }
+        var opened: URL?
+        let controller = makeController(checker: checker, visibleAnchor: { _ in nil }, urlOpener: { opened = $0 })
+        checker.setAutomaticChecksEnabled(true)
+        _ = try await performUpdateCheckerCheck(on: checker, trigger: .automatic)
+        await nextMainQueueTurn()
+        XCTAssertNotNil(checker.pendingAutomaticReminder)
+        XCTAssertNil(controller.confirmationPanel)
+        controller.menuWillOpen(controller.menu)
+        let item = try XCTUnwrap(controller.menu.item(withTitle: "Update Available: 0.5.0…"))
+        controller.menuDidClose(controller.menu)
+        clickItem(controller.menu, item)
+        await nextMainQueueTurn()
+        XCTAssertEqual(opened, checker.knownUpdate?.releasePageURL)
+        XCTAssertNil(checker.pendingAutomaticReminder)
+        XCTAssertNil(controller.confirmationPanel)
+        XCTAssertEqual(fetcher.requestCount, 1)
+    }
+
+    func testFeedbackKeepsItsArrowOverTheItemAtBothEdgesOfAnOffsetScreen() {
+        let screen = NSRect(x: -1024, y: 80, width: 1024, height: 768)
+        for (x, expected) in [(18, 3), (512, 397), (1006, 791)] {
+            let point = NSPoint(x: screen.minX + CGFloat(x), y: screen.maxY - 26)
+            let anchor = MenuFeedbackAnchor(point: point, screen: screen)
+            let frame = anchor.frame(for: NSSize(width: 230, height: 45))
+            XCTAssertEqual(frame.minX, screen.minX + CGFloat(expected))
+            XCTAssertEqual(frame.maxY, point.y - 1)
+            XCTAssertTrue(screen.contains(frame))
+        }
     }
 
     func testResultMessagesCoverEveryOutcomeInBothLanguages() async throws {

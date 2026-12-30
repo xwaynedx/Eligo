@@ -31,7 +31,12 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     private var settingsCancellable: AnyCancellable?
     private var languageCancellable: AnyCancellable?
     private var updateCheckerCancellables: Set<AnyCancellable> = []
-    private(set) var confirmationPanel: NSPanel?
+    private let visibleAnchor: @MainActor (NSStatusItem) -> MenuFeedbackAnchor?
+    private var menuIsTracking = false
+    private var deferredFeedbackScheduled = false
+    private var anchorCheckScheduled = false
+    private var awaitingVisibility: AnyCancellable?
+    private(set) var confirmationPanel: MenuFeedbackPanel?
 
     init(
         onOpenSettings: @escaping () -> Void,
@@ -44,6 +49,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         updateChecker: UpdateChecker,
         router: URLRouter, activator: any ApplicationActivating,
         statusItem: NSStatusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength),
+        visibleAnchor: @escaping @MainActor (NSStatusItem) -> MenuFeedbackAnchor? = MenuFeedbackAnchor.visible(for:),
         urlOpener: @escaping (URL) -> Void = { NSWorkspace.shared.open($0) },
         presentClearConfirmation: @escaping (LinkMenuPanel) -> Void = { $0.makeKeyAndOrderFront(nil) },
         onQuit: @escaping () -> Void
@@ -56,6 +62,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         self.urlOpener = urlOpener
         self.presentClearConfirmation = presentClearConfirmation
         self.statusItem = statusItem
+        self.visibleAnchor = visibleAnchor
         settingsItem = MenuActionItem(title: appLanguageStore.text("Settings"), actionHandler: onOpenSettings)
         alwaysShowChooserItem = NSMenuItem(title: appLanguageStore.text("Always Show Chooser"), action: nil, keyEquivalent: "")
         rescanBrowsersItem = MenuActionItem(title: appLanguageStore.text("Rescan Browsers"), actionHandler: onRescanBrowsers)
@@ -86,6 +93,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         statusItem.menu = menu
         router.stateChanged = { [weak self, weak menu] in
             if let menu { self?.updatePendingItems(in: menu) }
+            self?.scheduleReminder()
         }
 
         isUpdateCheckInFlight = updateChecker.lastCheckResult == .checking
@@ -102,6 +110,10 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             self?.currentKnownUpdate = update
             self?.refreshUpdateMenuItems()
         }.store(in: &updateCheckerCancellables)
+        updateChecker.$pendingAutomaticReminder.sink { [weak self] _ in
+            // Read the committed value after any other feedback from this event.
+            DispatchQueue.main.async { self?.refreshReminder() }
+        }.store(in: &updateCheckerCancellables)
 
         settingsCancellable = routingPreferencesStore.$settings.sink { [weak self] settings in
             self?.updateAlwaysShowChooserState(isEnabled: settings.alwaysShowChooser)
@@ -115,6 +127,16 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     func menuNeedsUpdate(_ menu: NSMenu) { updatePendingItems(in: menu) }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        menuIsTracking = true
+        if confirmationPanel?.reminder != nil { dismissConfirmation() }
+    }
+
+    func menuDidClose(_ menu: NSMenu) {
+        menuIsTracking = false
+        scheduleReminder()
+    }
 
     @objc func validateMenuItem(_ menuItem: NSMenuItem) -> Bool {
         if menuItem === checkForUpdatesItem { return !isUpdateCheckInFlight }
@@ -258,6 +280,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             guard let self else { return }
             clearConfirmationWindow = nil
             if confirmed { router.clearDeferredLinks(ids) }
+            scheduleReminder()
         })
         clearConfirmationWindow = panel
         presentClearConfirmation(panel)
@@ -276,14 +299,19 @@ final class MenuBarController: NSObject, NSMenuDelegate {
 
     @objc private func checkForUpdatesManually() {
         Task {
-            let result = await updateChecker.performCheck(trigger: .manual)
-            showUpdateCheckResult(result)
+            await updateChecker.checkManually { [self] result in
+                guard let text = appLanguageStore.updateCheckResultMessage(
+                    for: result, knownUpdate: updateChecker.knownUpdate
+                ) else { return false }
+                return showTransientConfirmation(text)
+            }
         }
     }
 
     @objc private func openDownloadPage() {
-        guard let url = updateChecker.knownUpdate?.releasePageURL else { return }
-        urlOpener(url)
+        guard let update = updateChecker.knownUpdate else { return }
+        updateChecker.acknowledgeUpdate(update)
+        urlOpener(update.releasePageURL)
     }
 
     private func refreshUpdateMenuItems(for language: AppLanguage? = nil) {
@@ -308,13 +336,6 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         }
     }
 
-    private func showUpdateCheckResult(_ result: UpdateCheckResult) {
-        guard let text = appLanguageStore.updateCheckResultMessage(
-            for: result, knownUpdate: updateChecker.knownUpdate
-        ) else { return }
-        showTransientConfirmation(text)
-    }
-
     private func updateAlwaysShowChooserState(isEnabled: Bool, language: AppLanguage? = nil) {
         alwaysShowChooserItem.state = isEnabled ? .on : .off
         statusItem.button?.image = EligoIcon.menuBarIcon(alwaysShowChooser: isEnabled)
@@ -329,8 +350,13 @@ final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     func showDeferredLinkFeedback() {
+        // Adding the deferred link has already scheduled a menu refresh.
+        // Reserve this turn for the user's feedback before the route finishes.
+        deferredFeedbackScheduled = true
         DispatchQueue.main.async { [weak self] in
-            guard let self, let button = statusItem.button else { return }
+            guard let self else { return }
+            deferredFeedbackScheduled = false
+            guard let button = statusItem.button else { return }
             let text = appLanguageStore.text("Link still pending — return to it from the Eligo menu")
             showTransientConfirmation(text)
             NSAccessibility.post(element: button, notification: .announcementRequested,
@@ -350,20 +376,93 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             guard let self, let notice, queuedLinkNotice === notice else { return }
             notice.orderOut(nil)
             queuedLinkNotice = nil
+            scheduleReminder()
         }
     }
 
-    private func showTransientConfirmation(_ text: String) {
-        guard let button = statusItem.button else { return }
-        confirmationPanel?.orderOut(nil)
-        let panel = MenuFeedbackPanel(text: text, anchor: button)
+    @discardableResult
+    private func showTransientConfirmation(_ text: String) -> Bool {
+        guard let anchor = MenuFeedbackAnchor.current(for: statusItem) else { return false }
+        dismissConfirmation()
+        let panel = MenuFeedbackPanel(text: text, anchor: anchor)
         confirmationPanel = panel
         panel.orderFrontRegardless()
+        dismissAfter(1.4, panel: panel)
+        return panel.isVisible
+    }
 
-        DispatchQueue.main.asyncAfter(deadline: .now() + 1.4) { [weak self, weak panel] in
+    private func dismissConfirmation() {
+        awaitingVisibility = nil
+        confirmationPanel?.orderOut(nil)
+        confirmationPanel = nil
+    }
+
+    private func dismissAfter(_ duration: TimeInterval, panel: MenuFeedbackPanel) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + duration) { [weak self, weak panel] in
             guard let self, let panel, self.confirmationPanel === panel else { return }
-            panel.orderOut(nil)
-            self.confirmationPanel = nil
+            dismissConfirmation()
+            refreshReminder()
+        }
+    }
+
+    private func scheduleReminder() {
+        guard updateChecker.pendingAutomaticReminder != nil || confirmationPanel?.reminder != nil else { return }
+        DispatchQueue.main.async { [weak self] in self?.refreshReminder() }
+    }
+
+    private func refreshReminder() {
+        let pending = updateChecker.pendingAutomaticReminder
+        let showing = confirmationPanel?.reminder
+        guard pending != nil || showing != nil else { return }
+        guard updateChecker.automaticChecksEnabled, !menuIsTracking, !deferredFeedbackScheduled,
+              router.activeRequestID == nil, router.pendingCount == 0,
+              clearConfirmationWindow == nil, queuedLinkNotice == nil else {
+            if showing != nil { dismissConfirmation() }
+            return
+        }
+        if let showing, showing != updateChecker.knownUpdate || (awaitingVisibility != nil && pending != showing) {
+            dismissConfirmation()
+        }
+        if let panel = confirmationPanel, panel.reminder == nil { return }
+
+        // AppKit can hide or move a status item without changing the screen
+        // configuration. Track only a pending or displayed reminder.
+        guard let anchor = visibleAnchor(statusItem), let button = statusItem.button else {
+            dismissConfirmation()
+            if pending != nil { checkAnchorAfter(1) }
+            return
+        }
+        if let panel = confirmationPanel {
+            panel.position(at: anchor)
+        } else if let pending, pending == updateChecker.knownUpdate,
+                  let text = appLanguageStore.updateCheckResultMessage(for: .updateAvailable, knownUpdate: pending) {
+            let panel = MenuFeedbackPanel(text: text, anchor: anchor, reminder: pending)
+            confirmationPanel = panel
+            // Start reading time as soon as the window becomes visible, even
+            // if it was initially covered or AppKit ordered it asynchronously.
+            awaitingVisibility = NotificationCenter.default.publisher(
+                for: NSWindow.didChangeOcclusionStateNotification, object: panel
+            ).sink { [weak self] _ in self?.scheduleReminder() }
+            panel.orderFrontRegardless()
+        }
+        guard let panel = confirmationPanel else { return }
+        if awaitingVisibility != nil, let pending, panel.reminder == pending, panel.isVisibleForInput {
+            awaitingVisibility = nil
+            updateChecker.acknowledgeUpdate(pending)
+            NSAccessibility.post(element: button, notification: .announcementRequested,
+                                 userInfo: [.announcement: "Eligo. " + panel.title,
+                                            .priority: NSAccessibilityPriorityLevel.medium.rawValue])
+            dismissAfter(3.5, panel: panel)
+        }
+        checkAnchorAfter(0.25)
+    }
+
+    private func checkAnchorAfter(_ seconds: TimeInterval) {
+        guard !anchorCheckScheduled else { return }
+        anchorCheckScheduled = true
+        DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { [weak self] in
+            self?.anchorCheckScheduled = false
+            self?.refreshReminder()
         }
     }
 
@@ -381,47 +480,6 @@ final class MenuBarController: NSObject, NSMenuDelegate {
         )
         refreshUpdateMenuItems(for: language)
         updatePendingItems(in: menu, language: language)
-    }
-}
-
-/// Even an inactive app's popover can receive keys while the chooser is closing.
-private final class MenuFeedbackPanel: LinkPanel {
-    override var canBecomeKey: Bool { false }
-    override var canBecomeMain: Bool { false }
-
-    init(text: String, anchor: NSStatusBarButton) {
-        let message = NSTextField(labelWithString: text)
-        message.font = .systemFont(ofSize: 12, weight: .medium)
-        message.textColor = .labelColor
-        message.lineBreakMode = .byWordWrapping
-        message.maximumNumberOfLines = 2
-        message.preferredMaxLayoutWidth = 206
-        message.translatesAutoresizingMaskIntoConstraints = false
-
-        let contentSize = NSSize(width: 230, height: max(38, message.fittingSize.height + 14))
-        let rect = NSRect(origin: .zero, size: contentSize)
-        super.init(contentRect: rect)
-        title = text
-        ignoresMouseEvents = true
-        let background = NSVisualEffectView(frame: rect)
-        background.material = .popover
-        background.state = .active
-        background.wantsLayer = true
-        background.layer?.cornerRadius = 14
-        background.layer?.masksToBounds = true
-        background.addSubview(message)
-        NSLayoutConstraint.activate([
-            message.leadingAnchor.constraint(equalTo: background.leadingAnchor, constant: 12),
-            message.trailingAnchor.constraint(equalTo: background.trailingAnchor, constant: -12),
-            message.centerYAnchor.constraint(equalTo: background.centerYAnchor)
-        ])
-        contentView = background
-        if let screen = anchor.window?.screen ?? NSScreen.main {
-            let visible = screen.visibleFrame
-            let center = anchor.window?.convertToScreen(anchor.convert(anchor.bounds, to: nil)).midX ?? visible.midX
-            let x = min(max(center - contentSize.width / 2, visible.minX + 8), visible.maxX - contentSize.width - 8)
-            setFrameOrigin(NSPoint(x: x, y: visible.maxY - contentSize.height - 6))
-        }
     }
 }
 
