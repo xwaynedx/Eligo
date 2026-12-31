@@ -2,6 +2,20 @@
 
 English | [简体中文](CHANGELOG.zh-CN.md)
 
+## Unreleased
+
+### Features
+
+- Choose whether to check for updates automatically on the last screen of the Welcome Guide. If you have never chosen, the switch starts on. Finishing the guide saves your choice. Skipping, closing the guide, or upgrading preserves your current setting.
+- Check for updates in About Eligo and Settings → General as well as from the menu bar. All three share a single check and link to the same release page when an update is available.
+- With automatic checks enabled, Eligo can now check for updates when it receives a web link, even if a rule opens the link while Eligo stays in the background. The link opens without waiting for the result.
+- When an automatic check finds a new version, Eligo briefly shows its version number below the menu bar icon. Eligo shows this reminder once per version and skips it if a manual check already showed you that version.
+
+### Fixes
+
+- Fixed an issue where the Welcome Guide opened too far to the right. On smaller screens, the **Next** button could end up off-screen. The guide now opens centered every time, including when you reopen it from the menu bar.
+- When the Eligo icon is visible, menu bar messages once again point to it with a small arrow.
+
 ## 0.3.0 — 2026-12-27
 
 Eligo 0.3.0 is the first version to include a prebuilt Mac app alongside the source code.

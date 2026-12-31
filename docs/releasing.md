@@ -82,10 +82,14 @@ When this upgrade path is adopted, the notarized release gate is complete only a
 - Confirm the version in `VERSION`; the workflow uses its run number as the build number.
 - For the first prebuilt application release, confirm `VERSION` is higher than `0.2.0`; `0.2.0` was source-only.
 - Confirm the final bundle identifier is `io.github.xwaynedx.eligo`.
+- Before documenting first-open behavior, start each case in a clean environment and confirm Gatekeeper is enabled with `spctl --status`. Download the candidate ZIP in a browser and confirm the extracted app has a quarantine attribute. Compare opening it directly from Downloads with moving it to Applications in Finder before opening. Repeat the Applications test with only the quarantine attribute removed from a verified test copy. Record the alert, process path, and whether the Welcome Guide appears. A process can exist while macOS is blocking launch. Verify the normal approval steps separately on the draft ZIP.
 - Review `README.md`, `README.zh-CN.md`, `CHANGELOG.md`, `CHANGELOG.zh-CN.md`, `docs/privacy.md`, and `docs/support.md`. Confirm that the language-switch links and both chooser screenshots are included in the public source tree.
 - Confirm the release notes template matches the installation and upgrade steps in both README files.
 - Confirm the public candidate has been reviewed and merged. On the exact `main` commit to be tagged, verify that Linux and both macOS jobs ran and passed. A skipped job does not count. If a documentation or website change skipped the macOS jobs, run CI manually on `main` and verify the run's commit SHA and all three results before tagging. Manual runs and the tag workflow always run the full suite.
-- Confirm the update-checker tests pass on that exact commit, including the tests that document request headers, the absence of cookies and credentials, redirect handling, and that the checker sends one request for each check without retrying by itself.
+- Confirm the update-checker tests pass on that exact commit. Verify request headers, the absence of cookies, credentials and incoming link data, redirect handling, and a single request with no automatic retries. Check that overlapping link delivery, activation and manual checks share one in-flight request.
+- Use a controlled newer release to check the one-time reminder. Confirm the menu item remains available and restarting Eligo does not repeat the reminder. If a manual check shows you the version first, the automatic reminder should never appear for that version. In a separate run, close, minimize, or fully cover About or Settings before the manual check returns. The next automatic check should still be able to announce that version.
+- Check that the reminder waits for the chooser or menu to close and for the icon to reappear when the menu bar is hidden in full screen. Verify that the arrow follows the icon, typing and clicks reach the underlying app, and VoiceOver announces the version once.
+- Simulate an unavailable icon when Eligo displays feedback for deferring a link, toggling Always Show Chooser, or checking for updates from the menu bar. These messages should appear briefly near the top of the screen without an arrow.
 - Confirm the tag is `v` followed by the exact contents of `VERSION`.
 
 ### Before publishing the draft
@@ -93,24 +97,46 @@ When this upgrade path is adopted, the notarized release gate is complete only a
 - Confirm the draft contains `Eligo-<version>-macos-universal.zip` and `Eligo-<version>-macos-universal.zip.sha256`, both non-empty.
 - Download the application ZIP from the draft in a browser. Verify its checksum and quarantine behavior, confirm that the executable contains `arm64` and `x86_64`, confirm Hardened Runtime is enabled, and confirm the bundle does not contain `get-task-allow`.
 - Validate installation, the macOS approval path, and the upgrade path exactly as written in the README and release notes: quit Eligo, replace the copy in Applications, reopen it, allow it when macOS requires approval, and confirm the version in About Eligo.
+- Keep the previous public version in a separate environment for the [post-publication upgrade check](#after-manual-publication). Update Check cannot discover a draft.
 - Confirm routing settings, the browser list, default-browser registration, and Launch at Login behavior match the current documentation after replacement.
 - Smoke default-browser registration, a Domain Rule, the Browser Chooser, and Launch at Login on the replacement build.
+- On a smaller display, check that the Welcome Guide opens horizontally centered on first launch and when reopened from the menu bar. Click **Next** without moving the window in both cases.
+- On a clean install, confirm that the Welcome Guide shows the switch selected before any choice is saved. Finish with it on and off in separate runs. Confirm the saved value in Settings → General after relaunch. Skipping or closing the guide must leave the previous value unchanged, including when the switch was changed in the guide.
 - Replace both hidden comments in the release notes with highlights in English and Simplified Chinese. Preview the draft and confirm both summaries are visible and match the changelogs.
 - Confirm the draft release notes match both README files and name the correct assets.
-
-For the first prebuilt application release, the before-publication part of phase-one acceptance proves the end-to-end download, approval, upgrade, and routing smoke path on the maintainer's machine. Update Check is verified immediately after publication as part of the same chain. The complete real-browser matrix is deferred until before public promotion.
 
 ### After manual publication
 
 - Confirm the release is published as a normal release, not a draft or prerelease, and that GitHub treats it as the latest release.
 - After publication and after every edit to the release notes, reopen the public release page. In each language, check that the highlights are visible, follow the installation and changelog links to the correct tag, and expand the instructions to confirm the checksum command appears in a code block and copies correctly.
 - Confirm the public assets have the same checksums as the validated draft assets. If they differ, treat the release as unvalidated and resolve it before announcing or relying on it.
-- Verify Update Check against the real release: a manual check reports the correct result, and its update traffic goes only to `api.github.com`. A manual check with networking unavailable reports a failure reason.
-- Confirm automatic checks are off by default. While they are off and no manual check is requested, Eligo produces no update traffic. After automatic checks are enabled, the first attempt records a new attempt time and update traffic goes only to `api.github.com`; reactivation or turning the setting off and on again within 24 hours does not record a new attempt or produce new update traffic.
+- On the previous public version, check for updates. Confirm the new version appears in the menu and survives a relaunch and a failed manual check. Open its release page through the configured browser routing. Upgrade via Finder, check the new version in About Eligo, and confirm the notification is gone.
+- On the new version, check from the menu, About Eligo, and Settings → General. Confirm the result matches the latest release and a manual check while offline gives a reason. Where a newer release is available, all three download actions should open the same release page.
+- Before the first saved choice and while automatic checks are off, send a web link and confirm that no automatic request starts. Enable checks and confirm the first attempt time is recorded. Within 24 hours, activating Eligo, sending another web link or turning the setting off and on again should leave that time unchanged.
 - Confirm checking from the menu does not disturb a link already waiting in the Browser Chooser.
-- Record the network-observation tool and what it showed.
+- Record the tool used to observe update traffic and whether the destination was `api.github.com`. Distinguish a local proxy connection from an observed upstream destination. Use the request tests for exact counts.
 - Record any abandoned draft, its version, the reason, and which draft-recovery path was used; confirm its tag was not moved or deleted.
 - Record the machine, macOS version, and architecture used for acceptance, and state plainly which systems or architectures were built but not validated on real hardware.
+
+### Automatic checks before public promotion
+
+Observe the last automatic attempt time across launches over several days. Keep the system clock unchanged.
+
+1. After a failed automatic check, activate Eligo and send a web link within 24 hours. Confirm the attempt time stays unchanged.
+2. Once more than 24 hours have passed and any rate limit has expired, send an HTTP or HTTPS link in the background. Use a Domain Rule that opens it directly. Confirm Eligo stays in the background, the browser receives the link once, and the attempt time advances. Record whether the link launched Eligo or it was already running.
+3. Turn off automatic checks. Confirm that relaunching Eligo, activating it and sending web links leave the attempt time unchanged. Verify that manual checks still work.
+
+### Real-browser checks before public promotion
+
+Use the release build and record the browser version, macOS version and CPU architecture. Test each listed destination with the browser quit and again with it running. Use a distinct test URL for each attempt and verify the browser receives it exactly once in the requested mode.
+
+| Browsers | Destinations |
+| --- | --- |
+| Safari, Chrome Canary, Firefox Developer Edition, Arc, Dia, Opera, Vivaldi, Orion | Normal. Confirm Private is unavailable. |
+| Google Chrome, Brave Browser, Helium, stable Firefox, Zen Browser | Normal and Private |
+| Microsoft Edge | Normal and Private. Keep its verification status explicit until tested. |
+
+For Private, confirm that a test cookie set in a Normal window is absent in the Private window. Exercise a matching Domain Rule, an unmatched link, a Bypass Destination, and Always Show Chooser. Open a local HTML file and check that the chooser starts on Normal and offers Private only where supported. Record passes, failures and untested cases separately. Firefox Nightly remains outside formal acceptance.
 
 ## Publish the website
 
