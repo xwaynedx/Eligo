@@ -341,6 +341,19 @@ final class MenuBarUpdateTests: XCTestCase {
             language.select(.simplifiedChinese)
             XCTAssertEqual(language.updateCheckResultMessage(for: result, knownUpdate: checker.knownUpdate, now: now), chinese, "Chinese text for \(result)")
         }
+
+        func feedback(_ result: UpdateCheckResult) -> String? {
+            language.updateCheckResultMessage(
+                for: result, knownUpdate: checker.knownUpdate, now: now, forMenuFeedback: true
+            )
+        }
+        language.select(.english)
+        XCTAssertEqual(feedback(.rateLimited(retryAt: retryAt)), "Too many requests.\nTry again later.")
+        XCTAssertEqual(feedback(.rateLimited(retryAt: now)), "Too many requests. Try again now.")
+        language.select(.simplifiedChinese)
+        XCTAssertEqual(feedback(.rateLimited(retryAt: retryAt)), "请求过于频繁，请稍后重试。")
+        XCTAssertEqual(feedback(.failure(.unexpectedHTTPStatus(statusCode: 302))), "检查更新失败：\n意外的 HTTP 状态（302）")
+        XCTAssertEqual(feedback(.failure(.serverError(statusCode: 503))), "检查更新失败：服务器错误（503）")
     }
 
     // The rate-limit copy deliberately carries no clock time or date: retrying

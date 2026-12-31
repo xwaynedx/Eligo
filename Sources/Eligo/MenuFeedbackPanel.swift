@@ -47,7 +47,6 @@ final class MenuFeedbackPanel: LinkPanel {
 
     private let background: NSVisualEffectView
     private let bodyHeight: CGFloat
-    private let messageCenter: NSLayoutConstraint
     private(set) var tipX: CGFloat = 0
     let reminder: KnownUpdate?
 
@@ -56,6 +55,7 @@ final class MenuFeedbackPanel: LinkPanel {
         let message = NSTextField(labelWithString: text)
         message.font = .systemFont(ofSize: 12, weight: .medium)
         message.textColor = .labelColor
+        message.alignment = .center
         message.lineBreakMode = .byWordWrapping
         message.maximumNumberOfLines = 2
         message.preferredMaxLayoutWidth = 206
@@ -65,7 +65,6 @@ final class MenuFeedbackPanel: LinkPanel {
         self.bodyHeight = bodyHeight
         let background = NSVisualEffectView()
         self.background = background
-        messageCenter = message.centerYAnchor.constraint(equalTo: background.centerYAnchor, constant: -anchor.arrowHeight / 2)
         let size = NSSize(width: 230, height: bodyHeight + anchor.arrowHeight)
         super.init(contentRect: anchor.frame(for: size))
         title = text
@@ -78,7 +77,8 @@ final class MenuFeedbackPanel: LinkPanel {
         NSLayoutConstraint.activate([
             message.leadingAnchor.constraint(equalTo: background.leadingAnchor, constant: 12),
             message.trailingAnchor.constraint(equalTo: background.trailingAnchor, constant: -12),
-            messageCenter
+            // The arrow adds height only above the body.
+            message.centerYAnchor.constraint(equalTo: background.bottomAnchor, constant: -bodyHeight / 2)
         ])
         position(at: anchor)
     }
@@ -87,7 +87,6 @@ final class MenuFeedbackPanel: LinkPanel {
         let size = NSSize(width: frame.width, height: bodyHeight + anchor.arrowHeight)
         let target = anchor.frame(for: size)
         let resized = frame.size != size
-        if resized { messageCenter.constant = -anchor.arrowHeight / 2 }
         if frame != target { setFrame(target, display: true) }
         let tip = anchor.point.x - frame.minX
         guard resized || tip != tipX || background.maskImage == nil else { return }
