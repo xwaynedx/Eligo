@@ -458,7 +458,7 @@ final class MenuBarController: NSObject, NSMenuDelegate {
             awaitingVisibility = nil
             updateChecker.acknowledgeUpdate(pending)
             NSAccessibility.post(element: button, notification: .announcementRequested,
-                                 userInfo: [.announcement: "Eligo. " + panel.title,
+                                 userInfo: [.announcement: panel.title,
                                             .priority: NSAccessibilityPriorityLevel.medium.rawValue])
             dismissAfter(3.5, panel: panel)
         }

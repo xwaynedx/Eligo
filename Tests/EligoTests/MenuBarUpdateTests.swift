@@ -62,9 +62,13 @@ final class MenuBarUpdateTests: XCTestCase {
         }
     }
 
-    private func feedbackText(_ controller: MenuBarController) -> String? {
+    private func feedbackField(_ controller: MenuBarController) -> NSTextField? {
         let view = controller.confirmationPanel?.contentView
-        return view?.subviews.compactMap { $0 as? NSTextField }.first?.stringValue
+        return view?.subviews.compactMap { $0 as? NSTextField }.first
+    }
+
+    private func feedbackText(_ controller: MenuBarController) -> String? {
+        feedbackField(controller)?.stringValue
     }
 
     func testCheckForUpdatesItemIsAlwaysPresentAndEnabledWhenIdle() throws {
@@ -156,6 +160,8 @@ final class MenuBarUpdateTests: XCTestCase {
         // The menu item updates inside the check, before the result panel is
         // posted; wait for the panel text itself rather than reading once.
         try await waitForUpdateCheckerTestCondition { self.feedbackText(controller) == "Update available: 0.5.0" }
+        XCTAssertEqual(controller.confirmationPanel?.title, "Update available: 0.5.0")
+        XCTAssertNotEqual(feedbackField(controller)?.accessibilityLabel(), "Eligo")
 
         let updateItem = try XCTUnwrap(menu.item(withTitle: "Update Available: 0.5.0…"))
         clickItem(menu, updateItem)
@@ -258,6 +264,8 @@ final class MenuBarUpdateTests: XCTestCase {
             self.feedbackText(controller) == "Update available: 0.5.0" && checker.pendingAutomaticReminder == nil
         }, timeout: 5)
         let panel = try XCTUnwrap(controller.confirmationPanel)
+        XCTAssertEqual(panel.title, "Eligo Update available: 0.5.0")
+        XCTAssertEqual(feedbackField(controller)?.accessibilityLabel(), "Eligo")
         XCTAssertTrue(panel.styleMask.contains(.nonactivatingPanel))
         XCTAssertFalse(panel.canBecomeKey)
         XCTAssertFalse(panel.canBecomeMain)
