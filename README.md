@@ -17,13 +17,13 @@ Eligo is a native macOS menu bar app that lets you choose which browser opens a 
 - Rule search, browser filters, and inline destination editing, with destinations grouped by Normal and Private mode.
 - Default-browser registration for HTTP and HTTPS.
 - Prebuilt App Download from GitHub Releases as a universal application ZIP.
-- Update Check in the menu bar, with optional automatic checks in General settings; Eligo only checks and prompts, and does not download or install updates.
+- Check for updates from the Eligo menu, About Eligo, or Settings → General. You decide when to download and install a new version.
 - Local HTML file handling.
 - Browser discovery, ordering, enablement, and custom browser apps.
 - English and Simplified Chinese UI.
 - Routing settings, language, optional Launch at Login, and the Automatically Check for Updates setting in General, with setup status and configuration recovery actions.
 
-Private mode is verified on real hardware for Google Chrome, Brave Browser, Zen Browser, Helium, and stable Firefox. Chrome, Brave, and Helium have also passed cold/warm launches through the current Eligo app and Cookie-isolation checks. Microsoft Edge declares Private support; its real-device verification is deferred.
+Google Chrome, Brave Browser, Zen Browser, Helium, and stable Firefox have passed Private mode tests on real Macs. Earlier tests also verified cold and warm launches and cookie isolation in Chrome, Brave, and Helium. Eligo offers Private mode for Microsoft Edge, but we have not verified it on a Mac yet.
 
 Firefox Nightly retains Normal and Private opening, but is excluded from formal real-device acceptance testing and carries no stability commitment. Other browsers retain Normal opening until a browser-specific Private path is verified.
 
@@ -81,9 +81,10 @@ Settings is divided into General, Browsers, and Rules. General brings together r
 
 ## Requirements
 
-- macOS 15.0 or later. Real-device acceptance so far covers macOS 26.4 on Apple Silicon; macOS 15 support is built but has not passed real-device acceptance.
-- Apple Silicon or Intel Mac. Intel support is built but has not passed real-device acceptance.
+- macOS 15.0 or later on an Apple silicon or Intel Mac.
 - At least one browser that handles HTTP or HTTPS links.
+
+We tested upgrading to Eligo 0.3.0 and reinstalling it on an Apple silicon Mac running macOS 26.4. We tested a 0.4.0 release candidate in a macOS 26.6.2 virtual machine. The universal build targets macOS 15 and Intel Macs. Installation on those configurations still needs testing on real hardware.
 
 ## Install
 
@@ -93,7 +94,7 @@ Settings is divided into General, Browsers, and Rules. General brings together r
 >
 > Before downloading, go to Safari → Settings → General and turn off **Open “safe” files after downloading** to keep the original ZIP for verification. If Safari asks for permission to download from GitHub, click **Allow**. You can restore the setting once both files have downloaded.
 
-1. Open [Releases](https://github.com/xwaynedx/Eligo/releases) and download `Eligo-<version>-macos-universal.zip` together with `Eligo-<version>-macos-universal.zip.sha256`. Put them in the same folder. The prebuilt app is a universal build for both Apple Silicon and Intel Macs.
+1. Under **Assets** on the [latest release](https://github.com/xwaynedx/Eligo/releases/latest), download `Eligo-<version>-macos-universal.zip` and `Eligo-<version>-macos-universal.zip.sha256`. Keep both files in the same folder with their original names.
 2. In that folder, open Terminal and run the following command, replacing `<version>` with the version you downloaded. Continue only when the file name is followed by `OK`.
 
    ```sh
@@ -102,36 +103,75 @@ Settings is divided into General, Browsers, and Rules. General brings together r
 
 ### First installation
 
-The app is currently ad-hoc signed and not notarized by Apple.
+Eligo is ad-hoc signed and has not been notarized by Apple. Only approve a download you trust and have verified.
 
-1. Open the ZIP, drag the extracted Eligo into Applications, and open it from there.
-2. If macOS says it cannot open Eligo because Apple cannot check it for malicious software, choose **Done**, not **Move to Trash**.
-3. Open System Settings → Privacy & Security, find Eligo, choose **Open Anyway**, confirm in the follow-up dialog, and authenticate when macOS asks.
-4. Open About Eligo from the menu bar and confirm the version and build number.
+1. Open the ZIP in Finder. Drag **Eligo** into **Applications** and open it there. If you open it directly from **Downloads**, macOS may use a temporary path.
+2. If you see **“Eligo” Not Opened** and Apple says it could not verify that Eligo is free of malware, click **Done**. If Eligo opens, skip to step 4.
+3. In **System Settings → Privacy & Security**, find Eligo and click **Open Anyway**. Confirm in the next dialog and authenticate if prompted. [Apple’s guide to these alerts](https://support.apple.com/en-us/102445) explains when to stop.
+4. In the menu bar, click the Eligo icon and choose **About Eligo**. Check the version against the release you downloaded.
 
-After installation, open Settings from the Eligo menu bar icon. In General, click **Set** in the **Default Browser** card. If macOS asks which browser to use, confirm Eligo as the default for HTTP and HTTPS links. You can also choose Eligo in System Settings → Desktop & Dock → Default web browser.
+In the Welcome Guide, set Eligo as your default browser and choose whether to [check for updates automatically](#update-check). To return to the guide, choose **Show Welcome Guide** from the Eligo menu.
+
+If you skipped setup, open **Settings → General** and click **Set** under **Default Browser**. Confirm Eligo when macOS asks. You can also select it in **System Settings → Desktop & Dock → Default web browser**. Try a link from Mail to check that the chooser appears or a matching rule opens the link.
 
 ### Upgrade
 
-1. Quit Eligo from the menu bar.
-2. Replace the old Eligo in Applications with the newly downloaded and extracted Eligo.
-3. Reopen Eligo. In the macOS 26.4 upgrade test, each newly downloaded version had to be allowed again; if macOS blocks it, follow steps 2–3 in First installation.
-4. Open About Eligo and confirm the version number.
+1. Download and verify the new ZIP as above. Finish any deferred links you want to keep, then choose **Quit** from the Eligo menu.
+2. Open the ZIP in Finder. Drag **Eligo** into **Applications** and choose **Replace**.
+3. Reopen Eligo from **Applications**. If the verification alert appears again, follow steps 2–3 under [First installation](#first-installation).
+4. Open **About Eligo** from the menu bar and confirm the new version.
 
-In the macOS 26.4 replacement test, settings (including rules), the browser list, default-browser registration, and Launch at Login were preserved. Launch at Login did not need to be turned on again or approved again.
+When we upgraded to Eligo 0.3.0 on macOS 26.4, we had to approve the new download again. The upgrade preserved existing rules, the browser list, the default browser, and the Launch at Login setting. Upgrading leaves your automatic check setting unchanged.
+
+### Terminal troubleshooting
+
+If verification reports `FAILED open or read`, check the folder and file names. If Safari unpacked the ZIP, turn off automatic opening as described above and download the original ZIP again. If the checksum does not match, stop and download both files from the same release.
+
+To check whether the installed app has a download quarantine attribute, run this read-only command.
+
+```sh
+xattr -p com.apple.quarantine /Applications/Eligo.app
+```
+
+If the command prints a value, the attribute is present. If it reports `No such xattr`, the app bundle has no such attribute. For a missing file, check that you moved Eligo to Applications.
+
+For the verification alert, use **Open Anyway** as described under [First installation](#first-installation). The following command removes the quarantine attribute from Eligo and its contents. In our macOS 26.6.2 virtual machine, the Eligo 0.4.0 release candidate then opened without asking for approval.
+
+Use this command only for troubleshooting. First make sure you downloaded the ZIP from the official release page and verified it before extracting Eligo. Stop if [macOS reports that the app is damaged or will harm your Mac](https://support.apple.com/en-us/102445).
+
+```sh
+xattr -dr com.apple.quarantine /Applications/Eligo.app
+```
+
+## Update Check
+
+Choose **Check for Updates…** from the Eligo menu, or click **Check for Updates** in **About Eligo** or **Settings → General**. All three share a single check. When a new version is available, choose **Update Available** in the menu or **Go to Download Page** in either window. Eligo never downloads or installs updates.
+
+When an automatic check finds a new version, Eligo briefly shows the version number below its menu bar icon. You'll see this reminder only once per version, even across restarts. If a manual check already showed you that version, Eligo skips the reminder. The download page remains available from the menu.
+
+On a fresh install, automatic checks stay off until you save a choice. The last screen of the Welcome Guide shows your previous choice, or preselects **Automatically Check for Updates** if you have never made one.
+
+- Click **Start Using Eligo** to save your choice. The shortcut on that screen (**Add Your First Rule** or **Open Settings**) also saves it. Skipping or closing the guide leaves the setting unchanged.
+- You can change the switch at any time in **Settings → General**. Changes there take effect immediately.
+
+When you turn on automatic checks, Eligo determines whether a check is due. It does the same whenever it becomes active or receives an HTTP or HTTPS link. This includes links that open through a rule while Eligo stays in the background.
+
+Eligo sends an automatic request to GitHub only when a check is due. Attempts are normally at least 24 hours apart, even after a failure. Update requests never include your links, and links open without waiting for a response. See [Privacy](docs/privacy.md#update-check) for details.
+
+## Development
 
 ### Build from source
 
 Building the app requires macOS 15 or later and a full Xcode installation with a Swift 6 toolchain. The build script compiles the app icon with `xcrun actool`, which the standalone Command Line Tools do not provide.
 
-1. Clone this repository and enter it:
+1. Clone this repository and enter it.
 
    ```sh
    git clone https://github.com/xwaynedx/Eligo.git
    cd Eligo
    ```
 
-2. Build, install to `/Applications`, and launch:
+2. Build, install to `/Applications`, and launch.
 
    ```sh
    ./script/build_and_run.sh
@@ -139,20 +179,16 @@ Building the app requires macOS 15 or later and a full Xcode installation with a
 
    The script ad-hoc signs the bundle and replaces `/Applications/Eligo.app`.
 
-## Update Check
+### Testing and debugging
 
-Choose **Check for Updates…** in the Eligo menu to check manually. **Automatically Check for Updates** is in Settings → General and is off by default. Automatic checks usually run at most once a day and only query the latest public release. Eligo does not download or install updates. See [docs/privacy.md](docs/privacy.md) for the network request details.
-
-## Development
-
-The project is SwiftPM-based:
+Use SwiftPM to build and run the tests.
 
 ```sh
 swift build
 swift test
 ```
 
-`./script/build_and_run.sh` (see Install) stages and launches a local `.app` bundle so AppKit and LaunchServices behavior can be exercised correctly. [CONTRIBUTING.md](CONTRIBUTING.md) has the full contributor setup.
+Use [the build script](#build-from-source) to exercise AppKit and LaunchServices with a local `.app` bundle. [CONTRIBUTING.md](CONTRIBUTING.md) has the full contributor setup.
 
 For local debugging, use `./script/build_and_run.sh --debug` (or `debug`). It builds and signs the bundle, replaces the installation in `INSTALL_DIR` (default `/Applications`), verifies it, then opens its executable in LLDB. Set a breakpoint with `breakpoint set --name main`, enter `run`, and use `continue` after it stops.
 

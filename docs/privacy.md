@@ -1,6 +1,6 @@
 # Eligo Privacy
 
-Last updated: 2026-12-17
+Last updated 2026-12-29
 
 Eligo is a local menu bar utility. It does not require an account. Eligo has no server of its own and does not send browsing data to the developer.
 
@@ -16,11 +16,22 @@ Eligo may write operational messages to the local macOS unified log. URL values 
 
 ## Update Check
 
-Eligo can check whether a newer public release exists and report it to the user. It does not download or install updates.
+Eligo can tell you when a newer public release is available. It never downloads or installs updates. You can check manually from the Eligo menu, About Eligo, or Settings → General. Simultaneous checks share one request.
 
-- Update checks happen only after the user chooses **Check for Updates…**, or when an automatic check is due. Automatic checks are considered only if **Automatically Check for Updates** is enabled when Eligo becomes active or the user turns that setting on. They are off by default and usually run at most once a day. If the system time is adjusted, an automatic check may happen once earlier than that schedule.
+### Your choice
+
+On a fresh install, automatic checks are off until you save a choice. If you have never made a choice, the last screen of the Welcome Guide shows **Automatically Check for Updates** selected. You can clear it before finishing. **Start Using Eligo**, **Add Your First Rule**, and **Open Settings** on that screen all save the switch. Skipping or closing the guide keeps the previous setting. Upgrading also preserves it.
+
+You can change the setting immediately in **Settings → General**. Eligo stores your choice, the time of the last automatic attempt, any rate limit and any known newer release on your Mac. To avoid repeat reminders, it also remembers which versions it has shown you in a reminder or a manual check. This record stays on your Mac.
+
+### When Eligo contacts GitHub
+
+- When you turn on automatic checks, Eligo determines whether a check is due. While the setting is on, Eligo makes the same decision whenever it becomes active or receives an HTTP or HTTPS link, even if a rule opens the link in the background.
+- Eligo sends an automatic request only when a check is due. Automatic attempts are normally at least 24 hours apart, even after a failure. Adjusting the system clock can bring one check forward.
+- Turning off automatic checks stops future automatic requests. You can still check manually.
 - When a check contacts GitHub, Eligo sends a GET request directly to `https://api.github.com/repos/xwaynedx/Eligo/releases/latest`. The request does not pass through a server operated by the developer.
 - If a GitHub rate-limit retry time is still active, Eligo reports that state locally and does not send a new request until that time has passed.
+- The update request contains no part of the link you opened, including its domain. It does not identify the sending app or the browser you chose.
 - Eligo sets the request headers `Accept: application/vnd.github+json`, `User-Agent: Eligo`, and `Accept-Language: en`. The request does not include cookies, credentials, or device or usage information. As with any network request, the receiving server can see the IP address the request comes from.
 - Opening the release page or downloading an application ZIP is also a direct connection to GitHub; Eligo does not relay it.
 - For update checks and application ZIP downloads, the developer does not receive the requester's IP address or per-request logs.

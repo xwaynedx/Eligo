@@ -26,19 +26,23 @@ shasum -a 256 -c Eligo-{{VERSION}}-macos-universal.zip.sha256
 
 ### First Installation
 
-Eligo is currently ad-hoc signed and has not been notarized by Apple.
+Eligo is ad-hoc signed and has not been notarized by Apple. Only approve a download you trust and have verified.
 
-1. Open the ZIP, drag the extracted Eligo into Applications, and open it from there.
-2. If macOS says Apple cannot check Eligo for malicious software, choose **Done**. Do not choose **Move to Trash**.
-3. Open System Settings → Privacy & Security, find Eligo, choose **Open Anyway**, confirm in the follow-up dialog, and authenticate when macOS asks.
-4. Open About Eligo from the menu bar and confirm the version is `{{VERSION}}`.
+1. Open the ZIP in Finder. Drag **Eligo** into **Applications** and open it there. If you open it directly from **Downloads**, macOS may use a temporary path.
+2. If you see **“Eligo” Not Opened** and Apple says it could not verify that Eligo is free of malware, click **Done**. If Eligo opens, skip to step 4.
+3. In **System Settings → Privacy & Security**, find Eligo and click **Open Anyway**. Confirm in the next dialog and authenticate if prompted.
+4. In the menu bar, click the Eligo icon and choose **About Eligo**. Confirm the version is `{{VERSION}}`.
+
+Use the Welcome Guide to set Eligo as your default browser. On the last screen, automatic checks are preselected if you have never chosen. Finish to save your choice, or skip to keep your current setting. You can change it in **Settings → General**.
 
 ### Upgrading
 
-1. Quit Eligo from the menu bar.
-2. Replace the old Eligo in Applications with the newly downloaded and extracted Eligo.
-3. Reopen Eligo. If macOS blocks it, follow steps 2–3 under First Installation.
-4. Open About Eligo and confirm the version is `{{VERSION}}`.
+1. After verifying the ZIP, finish any deferred links you want to keep, then choose **Quit** from the Eligo menu.
+2. Open the ZIP in Finder. Drag **Eligo** into **Applications** and choose **Replace**.
+3. Reopen Eligo from **Applications**. If the verification alert appears again, follow steps 2–3 under First Installation.
+4. Open **About Eligo** from the menu bar and confirm the version is `{{VERSION}}`.
+
+Upgrading leaves your automatic check setting unchanged.
 
 </details>
 
@@ -70,18 +74,22 @@ shasum -a 256 -c Eligo-{{VERSION}}-macos-universal.zip.sha256
 
 ### 首次安装
 
-当前版本使用 Ad-hoc 签名，未经 Apple 公证。
+Eligo 使用 Ad-hoc 签名，未经 Apple 公证。请先确认下载来源可信且 ZIP 校验通过，再放行。
 
-1. 打开 ZIP 包，把解压得到的 Eligo 拖进“应用程序”，从那里打开 Eligo。
-2. 如果 macOS 提示无法打开 Eligo，因为 Apple 无法检查其是否包含恶意软件，选择“完成”，不要选择“移到废纸篓”。
-3. 打开“系统设置 → 隐私与安全性”，找到 Eligo，点“仍要打开”，在后续确认框中继续放行，并按系统提示验证身份。
-4. 从菜单栏打开“关于 Eligo”，确认版本号为 `{{VERSION}}`。
+1. 在访达中打开 ZIP 包，把解压得到的 Eligo 拖进“应用程序”，再从那里打开。直接从“下载”打开时，macOS 可能会使用临时路径。
+2. 如果看到「未打开“Eligo”」，提示 Apple 无法验证 Eligo 是否包含恶意软件，点“完成”。如果 Eligo 已打开，跳到第 4 步。
+3. 打开“系统设置 → 隐私与安全性”，找到 Eligo，点“仍要打开”。在「打开“Eligo”？」确认框中再次点“仍要打开”，按提示验证身份。
+4. 点菜单栏中的 Eligo 图标，选择“关于 Eligo”，确认版本号为 `{{VERSION}}`。
+
+在欢迎引导中将 Eligo 设为默认浏览器。如果从未做过选择，最后一步会预先勾选“自动检查更新”。完成引导会保存选择，跳过则保留原设置。随时可在“设置 → 通用”中修改。
 
 ### 覆盖升级
 
-1. 从菜单栏退出 Eligo。
-2. 用新下载并解压得到的 Eligo 替换“应用程序”里的旧版本。
-3. 重新打开 Eligo。如果 macOS 提示无法打开，请按“首次安装”的第 2–3 步放行。
-4. 打开“关于 Eligo”窗口，确认版本号为 `{{VERSION}}`。
+1. 校验 ZIP 后，先处理需要保留的挂起链接，再从 Eligo 菜单选择“退出”。
+2. 在访达中打开 ZIP 包，把 Eligo 拖进“应用程序”，选择“替换”。
+3. 从“应用程序”重新打开 Eligo。如果再次出现验证提示，按“首次安装”的第 2–3 步放行。
+4. 从菜单栏打开“关于 Eligo”，确认版本号为 `{{VERSION}}`。
+
+升级不会改变原有的自动检查设置。
 
 </details>
