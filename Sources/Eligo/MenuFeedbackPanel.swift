@@ -67,7 +67,14 @@ final class MenuFeedbackPanel: LinkPanel {
         self.background = background
         let size = NSSize(width: 230, height: bodyHeight + anchor.arrowHeight)
         super.init(contentRect: anchor.frame(for: size))
-        title = text
+        if reminder != nil {
+            // VoiceOver reads the window title in the foreground and the
+            // text field's value and label in the background.
+            title = "Eligo \(text)"
+            message.setAccessibilityLabel("Eligo")
+        } else {
+            title = text
+        }
         ignoresMouseEvents = true
         background.material = .popover
         background.state = .active
