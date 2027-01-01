@@ -497,14 +497,27 @@ final class UpdateCheckSettingsIntegrationTests: XCTestCase {
         _ = try await linkFrames(in: XCTUnwrap(reopened.window?.contentView), beside: versionLabel)
         reopened.window?.close()
 
+        clock.advance(by: UpdateChecker.automaticCheckInterval + 1)
+        let background = Task { await checker.performCheck(trigger: .automatic) }
+        try await waitForUpdateCheckerTestCondition { fetcher.requestCount == 4 }
+        fetcher.finishAll(.transportFailure(.networkUnavailable))
+        let backgroundResult = try await awaitUpdateCheckerTaskResult(background)
+        XCTAssertEqual(backgroundResult, .failure(.networkUnavailable))
+        let backgroundFrames = try await updateFrames("Check for Updates")
+        XCTAssertEqual(backgroundFrames, knownFrames)
+        let retainedAbout = try await linkFrames(in: aboutView, beside: versionLabel)
+        let retainedSettings = try await linkFrames(in: contentView, beside: "Check for Updates")
+        XCTAssertEqual(retainedAbout, aboutLink)
+        XCTAssertEqual(retainedSettings, settingsLink)
+
         language.select(.simplifiedChinese)
         let beforeFailure = try await updateFrames("检查更新")
         a11yPress(try await control("检查更新", in: aboutView))
-        try await waitForUpdateCheckerTestCondition { fetcher.requestCount == 4 }
+        try await waitForUpdateCheckerTestCondition { fetcher.requestCount == 5 }
         let whileChecking = try await updateFrames("正在检查更新…")
         XCTAssertEqual(whileChecking, beforeFailure)
         fetcher.finishAll(.transportFailure(.networkUnavailable))
-        _ = try await element("网络不可用", in: aboutView)
+        _ = try await element("检查失败（网络不可用）", in: aboutView)
         _ = try await element("检查更新失败：网络不可用", in: contentView)
         let afterFailure = try await updateFrames("检查更新")
         XCTAssertEqual(afterFailure, beforeFailure)
@@ -522,12 +535,12 @@ final class UpdateCheckSettingsIntegrationTests: XCTestCase {
             let version = "0.\(6 + index).0"
             let release = updateOutcome(statusCode: 200, body: try validReleaseBody(tag: "v" + version))
             a11yPress(try await control("检查更新", in: view))
-            try await waitForUpdateCheckerTestCondition { fetcher.requestCount == 5 + index * 2 }
+            try await waitForUpdateCheckerTestCondition { fetcher.requestCount == 6 + index * 2 }
             fetcher.finishAll(release)
             _ = try await element("发现新版本 " + version, in: view)
             clock.advance(by: UpdateChecker.automaticCheckInterval + 1)
             let automatic = Task { await checker.performCheck(trigger: .automatic) }
-            try await waitForUpdateCheckerTestCondition { fetcher.requestCount == 6 + index * 2 }
+            try await waitForUpdateCheckerTestCondition { fetcher.requestCount == 7 + index * 2 }
             fetcher.finishAll(release)
             let result = try await awaitUpdateCheckerTaskResult(automatic)
             XCTAssertEqual(result, .updateAvailable)

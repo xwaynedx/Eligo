@@ -56,10 +56,8 @@ struct UpdateCheckStatus: View {
     @State private var expiredRetry: Date?
 
     var body: some View {
-        let result = updateChecker.lastCompletedResult
-        // A relaunch can restore a version before this session's first check.
+        let display = updateChecker.windowResult
         let update = updateChecker.knownUpdate
-        let display: UpdateCheckResult = result == .idle && update != nil ? .updateAvailable : result
         if let message = appLanguageStore.updateCheckResultMessage(for: display, knownUpdate: update) {
             HStack(spacing: 7) {
                 if compact {
@@ -153,14 +151,20 @@ extension AppLanguageStore {
         }
     }
 
-    fileprivate func shortUpdateFailure(_ failure: UpdateCheckFailure) -> String {
+    func shortUpdateFailure(_ failure: UpdateCheckFailure) -> String {
         switch failure {
         case .unexpectedHTTPStatus(let code), .serverError(let code):
             return format("Check failed (HTTP %ld)", code)
         case .networkUnavailable:
-            return text("Network unavailable")
-        default:
-            return updateCheckFailureMessage(failure)
+            return text("Check failed (network unavailable)")
+        case .timeout:
+            return text("Update check timed out")
+        case .cancelled:
+            return text("Update check cancelled")
+        case .invalidResponse:
+            return text("Check failed (invalid response)")
+        case .invalidCurrentVersion:
+            return text("Check failed (invalid app version)")
         }
     }
 

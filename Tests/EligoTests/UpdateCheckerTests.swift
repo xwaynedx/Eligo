@@ -156,13 +156,69 @@ final class UpdateCheckerTests: XCTestCase {
             let task = Task { await checker.performCheck(trigger: .manual) }
             try await waitForUpdateCheckerTestCondition { fixture.fetcher.requestCount == index + 1 }
             XCTAssertEqual(checker.lastCheckResult, .checking)
-            XCTAssertEqual(checker.lastCompletedResult, previous)
+            XCTAssertEqual(checker.windowResult, previous)
             fixture.fetcher.finishAll(check.0)
             let result = try await awaitUpdateCheckerTaskResult(task)
             XCTAssertEqual(result, check.1)
-            XCTAssertEqual(checker.lastCompletedResult, result)
+            XCTAssertEqual(checker.windowResult, result)
             previous = result
         }
+    }
+
+    func testAutomaticFailureKeepsWindowResultUntilAConclusiveCheck() async throws {
+        let fixture = makeFixture()
+        defer { fixture.cleanup() }
+        let checker = fixture.checker
+        checker.setAutomaticChecksEnabled(true)
+
+        func check(_ outcome: UpdateReleaseFetchOutcome, expected: UpdateCheckResult) async throws {
+            fixture.clock.advance(by: UpdateChecker.automaticCheckInterval + 1)
+            fixture.fetcher.enqueue(outcome)
+            let result = try await performUpdateCheckerCheck(on: checker, trigger: .automatic)
+            XCTAssertEqual(result, expected)
+            XCTAssertEqual(checker.lastCheckResult, expected)
+        }
+
+        try await check(.transportFailure(.timeout), expected: .failure(.timeout))
+        XCTAssertEqual(checker.windowResult, .idle)
+        try await check(updateOutcome(statusCode: 200, body: validReleaseBody(tag: "v0.3")), expected: .upToDate)
+        try await check(.transportFailure(.networkUnavailable), expected: .failure(.networkUnavailable))
+        XCTAssertEqual(checker.windowResult, .upToDate)
+        try await check(updateOutcome(statusCode: 200, body: validReleaseBody(tag: "v0.5")), expected: .updateAvailable)
+        let known = try XCTUnwrap(checker.knownUpdate)
+        try await check(updateOutcome(statusCode: 503), expected: .failure(.serverError(statusCode: 503)))
+        XCTAssertEqual(checker.windowResult, .updateAvailable)
+        XCTAssertEqual(checker.knownUpdate, known)
+        try await check(updateOutcome(statusCode: 404), expected: .releaseUnavailable)
+        XCTAssertEqual(checker.windowResult, .releaseUnavailable)
+        XCTAssertNil(checker.knownUpdate)
+    }
+
+    func testRestoredVersionSurvivesAutomaticFailureAndLimitUntilManualCheck() async throws {
+        let fixture = makeFixture()
+        defer { fixture.cleanup() }
+        _ = try await establishKnownUpdate(on: fixture.checker, fetcher: fixture.fetcher, tag: "v0.5")
+        let checker = UpdateChecker(
+            currentVersion: "0.3", now: { [clock = fixture.clock] in clock.now() },
+            userDefaults: fixture.userDefaults, releaseFetcher: fixture.fetcher
+        )
+        checker.setAutomaticChecksEnabled(true)
+        XCTAssertEqual(checker.lastCheckResult, .idle)
+        XCTAssertEqual(checker.windowResult, .updateAvailable)
+        fixture.fetcher.enqueue(.transportFailure(.invalidResponse))
+        let failed = try await performUpdateCheckerCheck(on: checker, trigger: .automatic)
+        XCTAssertEqual(failed, .failure(.invalidResponse))
+        XCTAssertEqual(checker.windowResult, .updateAvailable)
+        fixture.clock.advance(by: UpdateChecker.automaticCheckInterval + 1)
+        fixture.fetcher.enqueue(updateOutcome(statusCode: 429, headers: ["Retry-After": "120"]))
+        let limited = try await performUpdateCheckerCheck(on: checker, trigger: .automatic)
+        XCTAssertEqual(limited, .rateLimited(retryAt: fixture.clock.now().addingTimeInterval(120)))
+        XCTAssertEqual(checker.windowResult, .updateAvailable)
+        let manual = try await performUpdateCheckerCheck(on: checker, trigger: .manual)
+        XCTAssertEqual(manual, limited)
+        XCTAssertEqual(checker.windowResult, limited)
+        XCTAssertEqual(checker.knownUpdate?.tag, "v0.5")
+        XCTAssertEqual(fixture.fetcher.requestCount, 3)
     }
 
     func testFailureOutcomesPreserveKnownUpdate() async throws {
@@ -622,6 +678,7 @@ final class UpdateCheckerTests: XCTestCase {
 
         XCTAssertEqual(result, .failure(.invalidCurrentVersion))
         XCTAssertEqual(developmentChecker.lastCheckResult, .failure(.invalidCurrentVersion))
+        XCTAssertEqual(developmentChecker.windowResult, .failure(.invalidCurrentVersion))
         XCTAssertNil(developmentChecker.knownUpdate)
         XCTAssertEqual(replacementFetcher.requestCount, 0)
     }
@@ -686,6 +743,7 @@ final class UpdateCheckerTests: XCTestCase {
         let cancelled = try await awaitUpdateCheckerTaskResult(first)
         XCTAssertEqual(cancelled, .failure(.cancelled))
         XCTAssertEqual(checker.lastCheckResult, .failure(.cancelled))
+        XCTAssertEqual(checker.windowResult, .failure(.cancelled))
         XCTAssertNil(checker.inFlightSharedCheck)
 
         let second = Task { await checker.performCheck(trigger: .manual) }
@@ -790,6 +848,32 @@ final class UpdateCheckerTests: XCTestCase {
         XCTAssertEqual(checker.lastCheckResult, .updateAvailable)
     }
 
+    func testManualJoiningAutomaticCheckShowsFailureOnlyWhileStillWaiting() async throws {
+        for cancelManual in [false, true] {
+            let fixture = makeControlledFixture()
+            defer { fixture.cleanup() }
+            let checker = fixture.checker
+            checker.setAutomaticChecksEnabled(true)
+            let failure = UpdateReleaseFetchOutcome.transportFailure(.timeout)
+            defer { fixture.fetcher.finishAll(failure) }
+            let automatic = Task { await checker.performCheck(trigger: .automatic) }
+            try await waitForUpdateCheckerTestCondition { fixture.fetcher.requestCount == 1 }
+            let manual = Task { await checker.performCheck(trigger: .manual) }
+            try await waitForUpdateCheckerTestCondition { checker.inFlightCheckWaiterCount == 2 }
+            if cancelManual {
+                manual.cancel()
+                try await waitForUpdateCheckerTestCondition { checker.inFlightCheckWaiterCount == 1 }
+            }
+            fixture.fetcher.finishAll(failure)
+            let automaticResult = try await awaitUpdateCheckerTaskResult(automatic)
+            let manualResult = try await awaitUpdateCheckerTaskResult(manual)
+            XCTAssertEqual(automaticResult, .failure(.timeout))
+            XCTAssertEqual(manualResult, cancelManual ? .failure(.cancelled) : .failure(.timeout))
+            XCTAssertEqual(checker.windowResult, cancelManual ? .idle : .failure(.timeout))
+            XCTAssertEqual(fixture.fetcher.requestCount, 1)
+        }
+    }
+
     func testAutomaticCheckReusingFailingManualCheckDoesNotRecordAutomaticAttempt() async throws {
         let fixture = makeControlledFixture()
         defer { fixture.cleanup() }
@@ -805,6 +889,7 @@ final class UpdateCheckerTests: XCTestCase {
         let automaticResult = try await awaitUpdateCheckerTaskResult(automatic)
         XCTAssertEqual(manualResult, .failure(.networkUnavailable))
         XCTAssertEqual(automaticResult, .failure(.networkUnavailable))
+        XCTAssertEqual(fixture.checker.windowResult, .failure(.networkUnavailable))
         let storedData = try XCTUnwrap(fixture.userDefaults.data(forKey: UpdateChecker.storageKey))
         let storedObject = try XCTUnwrap(JSONSerialization.jsonObject(with: storedData) as? [String: Any])
         XCTAssertNil(storedObject["lastAutomaticCheckAttemptAt"])
