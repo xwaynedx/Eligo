@@ -527,6 +527,84 @@ final class ChooserKeyboardFocusTests: XCTestCase {
         next.panel.sendEvent(chooserKeyEvent(keyCode: 18, characters: "1", windowNumber: next.panel.windowNumber))
         XCTAssertEqual(completed, [nil, nil, OpenDestinationID(browserID: browsers[0].id, mode: .normal)])
         XCTAssertTrue(settings.canBecomeKey)
+
+        let pinned = try present([browsers[0]])
+        defer { pinned.view.onCancel?() }
+        sendTab(to: pinned.panel)
+        let pinnedTitle = try XCTUnwrap((pinned.panel.firstResponder as? NSView)?.superview as? URLTitleView)
+        pinnedTitle.expandButton.performClick(nil)
+        XCTAssertTrue(pinned.panel.childWindows?.first?.isKeyWindow == true)
+        let row = try XCTUnwrap(browserChooserRows(in: pinned.view).first)
+        let center = row.convert(NSPoint(x: row.bounds.midX, y: row.bounds.midY), to: nil)
+        let click = try XCTUnwrap(NSEvent.mouseEvent(
+            with: .leftMouseDown, location: center, modifierFlags: [], timestamp: mouse.now + 1,
+            windowNumber: pinned.panel.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1
+        ))
+        // A synthetic click can still reach the row in a foreground test host.
+        // Observe key status at hit testing, before AppKit handles activation.
+        final class FocusProbe: NSView {
+            var wasKeyAtFirstHit: Bool?
+
+            override func hitTest(_ point: NSPoint) -> NSView? {
+                if wasKeyAtFirstHit == nil { wasKeyAtFirstHit = window?.isKeyWindow }
+                return nil
+            }
+        }
+        let probe = FocusProbe(frame: row.bounds)
+        row.addSubview(probe)
+        pinned.panel.sendEvent(click)
+        XCTAssertEqual(probe.wasKeyAtFirstHit, true)
+        XCTAssertFalse(pinned.panel.isVisible)
+        let destination = OpenDestinationID(browserID: browsers[0].id, mode: .normal)
+        XCTAssertEqual(completed, [nil, nil, destination, destination])
+    }
+
+    func testOutsideClickFadeWithoutSuccessorDoesNotPromoteSettings() throws {
+        let app = NSApplication.shared
+        try XCTSkipUnless(app.isRunning && app.activationPolicy() != .prohibited,
+                          "此用例需要运行 AppKit 事件循环且可激活的应用宿主")
+        let settings = EligoWindow(contentRect: NSRect(x: 100, y: 100, width: 320, height: 240),
+                                   styleMask: [.titled, .closable], backing: .buffered, defer: false)
+        settings.isReleasedWhenClosed = false
+        defer { settings.close() }
+        settings.makeKeyAndOrderFront(nil)
+
+        let mouse = ChooserMouseEventSource()
+        var deferred: [URL] = []
+        let controller = ChooserWindowController(
+            appLanguageStore: makeEnglishAppLanguageStore(),
+            mouseEvents: mouse.events, now: { mouse.now },
+            onDeferLink: { deferred.append($0.url) }
+        )
+        let url = URL(string: "https://example.com/fade")!
+        let browser = makeBrowser(name: "Browser", bundleIdentifier: "test.fade")
+        controller.present(link: IncomingLink(url: url),
+                           destinations: DestinationCatalog(enabledBrowsers: [browser]).destinations,
+                           recentBrowserID: nil) { XCTAssertNil($0) }
+        func waitWhile(_ condition: () -> Bool) {
+            let deadline = Date(timeIntervalSinceNow: 3)
+            while condition() && Date() < deadline {
+                if let event = app.nextEvent(matching: .any, until: Date(timeIntervalSinceNow: 0.02),
+                                             inMode: .default, dequeue: true) {
+                    app.sendEvent(event)
+                }
+            }
+        }
+        waitWhile { !controller.isInFront }
+        let panel = try XCTUnwrap(app.windows.compactMap { $0 as? NSPanel }.first { $0.delegate === controller })
+        XCTAssertTrue(panel.isKeyWindow)
+        XCTAssertTrue(panel.isMainWindow)
+        try XCTUnwrap(mouse.globalHandlers.last)(mouse.click())
+        XCTAssertEqual(deferred, [url])
+
+        // No successor will take focus after the fade finishes.
+        waitWhile { panel.isVisible }
+        XCTAssertFalse(panel.isVisible)
+        XCTAssertTrue(settings.isVisible)
+        XCTAssertFalse(settings.isKeyWindow)
+        XCTAssertFalse(settings.isMainWindow)
+        XCTAssertTrue(settings.canBecomeKey)
+        withExtendedLifetime(controller) {}
     }
 
     func testTabFocusRevealsOffscreenNormalRowAndArrowNavigationResumesSelection() throws {

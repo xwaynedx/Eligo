@@ -571,6 +571,11 @@ private final class ChooserPanel: LinkPanel {
     override var canBecomeMain: Bool { !ignoresMouseEvents }
 
     override func sendEvent(_ event: NSEvent) {
+        // A pinned preview owns the keyboard. Restore the chooser before
+        // AppKit consumes the first click in the browser list to focus it.
+        if event.type == .leftMouseDown, childWindows?.contains(where: { $0.isKeyWindow }) == true {
+            makeKey()
+        }
         switch event.type {
         case .keyDown, .flagsChanged, .leftMouseDown, .rightMouseDown, .otherMouseDown, .scrollWheel:
             dismissHelp()

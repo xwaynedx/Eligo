@@ -145,7 +145,7 @@ xattr -dr com.apple.quarantine /Applications/Eligo.app
 
 ## Update Check
 
-Choose **Check for Updates…** from the Eligo menu, or click **Check for Updates** in **About Eligo** or **Settings → General**. All three share a single check. When a new version is available, choose **Update Available** in the menu or **Go to Download Page** in either window. Eligo never downloads or installs updates.
+Choose **Check for Updates…** from the Eligo menu, or click **Check for Updates** in **About Eligo** or **Settings → General**. All three share a single check. To open the release page, choose **Update Available** in the menu or follow the **Update available** link marked **↗** in either window. Eligo never downloads or installs updates.
 
 When an automatic check finds a new version, Eligo briefly shows the version number below its menu bar icon. You'll see this reminder only once per version, even across restarts. If a manual check already showed you that version, Eligo skips the reminder. The download page remains available from the menu.
 
