@@ -269,12 +269,7 @@ private final class URLPreviewPanel: LinkPanel {
         self.language = language
         let frame = NSRect(origin: .zero, size: Self.preferredSize)
         super.init(contentRect: frame)
-        let content = NSVisualEffectView(frame: frame)
-        content.material = .popover
-        content.state = .active
-        content.wantsLayer = true
-        content.layer?.cornerRadius = 10
-        content.layer?.masksToBounds = true
+        let content = RoundedPanelBackground(frame: frame, radius: 10)
         contentView = content
         let heading = NSTextField(labelWithString: AppLanguageStore.localizedText("Full Link", for: language))
         heading.font = .systemFont(ofSize: 11, weight: .semibold)

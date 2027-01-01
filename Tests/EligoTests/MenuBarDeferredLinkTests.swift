@@ -91,6 +91,18 @@ final class MenuBarDeferredLinkTests: XCTestCase {
         XCTAssertTrue(try XCTUnwrap(menu.item(withTitle: "1 Earlier Link")?.submenu?.items.first).isEnabled)
     }
 
+    func testQueueAndClearPanelsUseTheirOwnRoundedMasksInBothLanguages() throws {
+        _ = NSApplication.shared
+        let language = makeEnglishAppLanguageStore()
+        for locale in [AppLanguage.english, .simplifiedChinese] {
+            language.select(locale)
+            let notice = LinkMenuPanel(language: language, purpose: .queued)
+            let clear = LinkMenuPanel(language: language, purpose: .clearDeferredLinks(count: 12) { _ in })
+            try assertRoundedPanel(notice, radius: 14)
+            try assertRoundedPanel(clear, radius: 14)
+        }
+    }
+
     func testQueuedLinkNoticeIsVisibleAcrossSpacesWithoutAcceptingInput() {
         _ = NSApplication.shared
         let language = makeEnglishAppLanguageStore()

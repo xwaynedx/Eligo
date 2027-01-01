@@ -1,5 +1,44 @@
 import AppKit
 
+/// The window shadow needs the same outline as the popover material.
+final class RoundedPanelBackground: NSVisualEffectView {
+    private let radius: CGFloat
+
+    init(frame: NSRect, radius: CGFloat) {
+        self.radius = radius
+        super.init(frame: frame)
+        material = .popover
+        state = .active
+        wantsLayer = true
+        updateMask()
+    }
+
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+
+    override func setFrameSize(_ newSize: NSSize) {
+        super.setFrameSize(newSize)
+        updateMask()
+    }
+
+    private func updateMask() {
+        guard !bounds.isEmpty, maskImage?.size != bounds.size else { return }
+        let corner = min(radius, bounds.width / 2, bounds.height / 2)
+        maskImage = NSImage(size: bounds.size, flipped: false) { rect in
+            NSColor.white.setFill()
+            NSBezierPath(roundedRect: rect, xRadius: corner, yRadius: corner).fill()
+            return true
+        }
+        if let window, window.isVisible { window.invalidateShadow() }
+    }
+
+    override func viewDidMoveToWindow() {
+        super.viewDidMoveToWindow()
+        guard let window else { return }
+        // The preview can be resized between attaching the content and ordering it on screen.
+        DispatchQueue.main.async { [weak window] in window?.invalidateShadow() }
+    }
+}
+
 /// Menu feedback and confirmation share the chooser's full-screen behavior.
 /// Only the confirmation has controls and can take the keyboard.
 final class LinkMenuPanel: LinkPanel {
@@ -64,12 +103,7 @@ final class LinkMenuPanel: LinkPanel {
         }
 
         let size = stack.fittingSize
-        let background = NSVisualEffectView(frame: NSRect(origin: .zero, size: size))
-        background.material = .popover
-        background.state = .active
-        background.wantsLayer = true
-        background.layer?.cornerRadius = 14
-        background.layer?.masksToBounds = true
+        let background = RoundedPanelBackground(frame: NSRect(origin: .zero, size: size), radius: 14)
         stack.frame = background.bounds
         background.addSubview(stack)
         contentView = background
