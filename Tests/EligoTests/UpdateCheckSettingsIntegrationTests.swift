@@ -457,10 +457,42 @@ final class UpdateCheckSettingsIntegrationTests: XCTestCase {
             _ = try await control("Go to Download Page", in: view)
         }
 
+        func checkKnownVersionSpacing(in view: NSView) async throws {
+            let version = try await element("Update available: 0.5.0", in: view)
+            let button = try await control("Check for Updates", in: view)
+            let labelFrame = try XCTUnwrap(version.accessibilityFrame?())
+            let buttonFrame = try XCTUnwrap(button.accessibilityFrame?())
+            let gap = abs(labelFrame.midY - buttonFrame.midY) - (labelFrame.height + buttonFrame.height) / 2
+            XCTAssertEqual(gap, 8, accuracy: 1)
+        }
+        for view in [aboutView, contentView] {
+            try await checkKnownVersionSpacing(in: view)
+        }
+        let knownFrames = try await updateFrames("Check for Updates")
+        // An extra row would push the bottom of the buttons out of the settings scroll view.
+        XCTAssertEqual(knownFrames[1].midY, initialFrames[1].midY, accuracy: 1)
+        a11yPress(try await control("Check for Updates", in: aboutView))
+        try await waitForUpdateCheckerTestCondition { fetcher.requestCount == 3 }
+        let recheckingFrames = try await updateFrames("Checking for Updates…")
+        XCTAssertEqual(recheckingFrames, knownFrames)
+        fetcher.finishAll(updateOutcome(statusCode: 200, body: try validReleaseBody(tag: "v0.5.0")))
+        try await waitForUpdateCheckerTestCondition { checker.lastCheckResult == .updateAvailable }
+        let checkedFrames = try await updateFrames("Check for Updates")
+        XCTAssertEqual(checkedFrames, knownFrames)
+
+        let restored = UpdateChecker(currentVersion: "0.2.0", userDefaults: defaults, releaseFetcher: fetcher)
+        XCTAssertEqual(restored.lastCheckResult, .idle)
+        let reopened = AboutWindowController(
+            appLanguageStore: language, updateChecker: restored, applicationPresentationController: presentation
+        )
+        reopened.show()
+        try await checkKnownVersionSpacing(in: XCTUnwrap(reopened.window?.contentView))
+        reopened.window?.close()
+
         language.select(.simplifiedChinese)
         _ = try await control("检查更新", in: contentView)
         a11yPress(try await control("检查更新", in: aboutView))
-        try await waitForUpdateCheckerTestCondition { fetcher.requestCount == 3 }
+        try await waitForUpdateCheckerTestCondition { fetcher.requestCount == 4 }
         fetcher.finishAll(.transportFailure(.networkUnavailable))
         for view in [aboutView, contentView] {
             _ = try await element("检查更新失败：网络不可用", in: view)
@@ -478,12 +510,12 @@ final class UpdateCheckSettingsIntegrationTests: XCTestCase {
             let version = "0.\(6 + index).0"
             let release = updateOutcome(statusCode: 200, body: try validReleaseBody(tag: "v" + version))
             a11yPress(try await control("检查更新", in: view))
-            try await waitForUpdateCheckerTestCondition { fetcher.requestCount == 4 + index * 2 }
+            try await waitForUpdateCheckerTestCondition { fetcher.requestCount == 5 + index * 2 }
             fetcher.finishAll(release)
             _ = try await element("发现新版本 " + version, in: view)
             clock.advance(by: UpdateChecker.automaticCheckInterval + 1)
             let automatic = Task { await checker.performCheck(trigger: .automatic) }
-            try await waitForUpdateCheckerTestCondition { fetcher.requestCount == 5 + index * 2 }
+            try await waitForUpdateCheckerTestCondition { fetcher.requestCount == 6 + index * 2 }
             fetcher.finishAll(release)
             let result = try await awaitUpdateCheckerTaskResult(automatic)
             XCTAssertEqual(result, .updateAvailable)

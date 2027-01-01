@@ -28,27 +28,18 @@ struct UpdateCheckControls: View, AppLocalizing {
         let result = updateChecker.lastCheckResult
         let checking = result == .checking
         VStack(alignment: alignment, spacing: 8) {
-            if let version = appLanguageStore.updateCheckResultMessage(
-                for: .updateAvailable, knownUpdate: updateChecker.knownUpdate
-            ) {
-                Text(version).fontWeight(.medium)
-            }
-
-            // The known release survives a failed check and a relaunch.
-            // Show its version once, independently of the most recent result.
-            if result != .updateAvailable {
-                ZStack(alignment: Alignment(horizontal: alignment, vertical: .top)) {
-                    // Reserve the localized failure message's wrapped height even on the first check.
-                    resultLabel(.failure(.unexpectedHTTPStatus(statusCode: 599)))
-                        .hidden()
-                        .accessibilityHidden(true)
-                    if case let .rateLimited(retryAt) = result, retryAt > .now {
-                        TimelineView(.explicit([Date.now, retryAt])) { context in
-                            resultLabel(result, now: context.date)
-                        }
-                    } else {
-                        resultLabel(result)
+            // Reserve the wrapped status height, including a known version.
+            // The version uses this same space on recheck and after relaunch.
+            ZStack(alignment: Alignment(horizontal: alignment, vertical: .bottom)) {
+                statusLine(.failure(.unexpectedHTTPStatus(statusCode: 599)))
+                    .hidden()
+                    .accessibilityHidden(true)
+                if case let .rateLimited(retryAt) = result, retryAt > .now {
+                    TimelineView(.explicit([Date.now, retryAt])) { context in
+                        statusLine(result, now: context.date)
                     }
+                } else {
+                    statusLine(result)
                 }
             }
 
@@ -82,14 +73,21 @@ struct UpdateCheckControls: View, AppLocalizing {
         }
     }
 
-    @ViewBuilder private func resultLabel(_ result: UpdateCheckResult, now: Date = Date()) -> some View {
-        if let message = appLanguageStore.updateCheckResultMessage(
-            for: result, knownUpdate: updateChecker.knownUpdate, now: now
-        ) {
-            Text(message)
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+    private func statusLine(_ result: UpdateCheckResult, now: Date = Date()) -> some View {
+        HStack(alignment: .lastTextBaseline, spacing: 12) {
+            if let version = appLanguageStore.updateCheckResultMessage(
+                for: .updateAvailable, knownUpdate: updateChecker.knownUpdate
+            ) {
+                Text(version).fontWeight(.medium).layoutPriority(1)
+            }
+            if result != .updateAvailable, let message = appLanguageStore.updateCheckResultMessage(
+                for: result, knownUpdate: updateChecker.knownUpdate, now: now
+            ) {
+                Text(message)
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
         }
     }
 }
