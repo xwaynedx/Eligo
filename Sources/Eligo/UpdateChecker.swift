@@ -412,6 +412,11 @@ final class UpdateChecker: ObservableObject {
 
     @Published private(set) var knownUpdate: KnownUpdate?
     @Published private(set) var lastCheckResult: UpdateCheckResult
+    // Both windows must keep the same result, even if opened mid-request.
+    private var resultBeforeCheck: UpdateCheckResult = .idle
+    var lastCompletedResult: UpdateCheckResult {
+        lastCheckResult == .checking ? resultBeforeCheck : lastCheckResult
+    }
     @Published private(set) var automaticChecksEnabled: Bool
     @Published private(set) var hasUserMadeAutomaticCheckChoice: Bool
     @Published private(set) var pendingAutomaticReminder: KnownUpdate?
@@ -592,6 +597,7 @@ final class UpdateChecker: ObservableObject {
             return result
         }
 
+        resultBeforeCheck = lastCheckResult
         lastCheckResult = .checking
         let sharedCheck = SharedUpdateCheck()
         let task = Task<UpdateCheckResult, Never> { [weak self, sharedCheck] in

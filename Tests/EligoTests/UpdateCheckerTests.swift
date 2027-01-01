@@ -137,6 +137,34 @@ final class UpdateCheckerTests: XCTestCase {
         }
     }
 
+    func testRecheckKeepsLastCompletedResultUntilResponseArrives() async throws {
+        let fixture = makeControlledFixture()
+        let checker = fixture.checker
+        let release = updateOutcome(statusCode: 200, body: try validReleaseBody(tag: "v0.5.0"))
+        defer {
+            fixture.fetcher.finishAll(release)
+            fixture.cleanup()
+        }
+        let checks: [(UpdateReleaseFetchOutcome, UpdateCheckResult)] = [
+            (release, .updateAvailable),
+            (release, .updateAvailable),
+            (.transportFailure(.networkUnavailable), .failure(.networkUnavailable)),
+            (release, .updateAvailable)
+        ]
+        var previous = UpdateCheckResult.idle
+        for (index, check) in checks.enumerated() {
+            let task = Task { await checker.performCheck(trigger: .manual) }
+            try await waitForUpdateCheckerTestCondition { fixture.fetcher.requestCount == index + 1 }
+            XCTAssertEqual(checker.lastCheckResult, .checking)
+            XCTAssertEqual(checker.lastCompletedResult, previous)
+            fixture.fetcher.finishAll(check.0)
+            let result = try await awaitUpdateCheckerTaskResult(task)
+            XCTAssertEqual(result, check.1)
+            XCTAssertEqual(checker.lastCompletedResult, result)
+            previous = result
+        }
+    }
+
     func testFailureOutcomesPreserveKnownUpdate() async throws {
         let invalidJSONOutcome = updateOutcome(statusCode: 200, body: Data("not json".utf8))
         let invalidTagBody = try validReleaseBody(tag: "not-a-version")

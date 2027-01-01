@@ -7,7 +7,7 @@ English | [简体中文](CHANGELOG.zh-CN.md)
 ### Fixes
 
 - Fixed bright corners in the shadows of the full link preview, the queued link notice, and the confirmation for clearing deferred links.
-- Kept the update button and surrounding content in place during checks in Settings and About Eligo. Opening About Eligo no longer focuses the button automatically. Press Tab to focus it with keyboard navigation enabled.
+- In Settings and About Eligo, the check button stays in place and the previous result stays visible during a recheck. The new version number links to the release page. About Eligo opens without focusing a control. With keyboard navigation enabled, press Tab to reach the button or link.
 
 ## 0.4.0 — 2027-01-01
 

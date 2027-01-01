@@ -64,16 +64,21 @@ struct AboutView: View, AppLocalizing {
                     Text(AppMetadata.name)
                         .font(.title2)
                         .fontWeight(.semibold)
-                    Text(appLanguageStore.format("Version %@ (Build %@)", AppMetadata.version, AppMetadata.build))
-                        .font(.callout)
-                        .foregroundStyle(.secondary)
+                    HStack(spacing: 7) {
+                        Text(appLanguageStore.format("Version %@ (Build %@)", AppMetadata.version, AppMetadata.build))
+                            .foregroundStyle(.secondary)
+                        UpdateCheckStatus(appLanguageStore: appLanguageStore, updateChecker: updateChecker, compact: true)
+                    }
+                    .font(.callout)
+                    .lineLimit(1)
+                    .frame(height: 16)
                     Text(t("A menu bar app that routes links to the browser destination you choose."))
                         .font(.callout)
                         .foregroundStyle(.secondary)
                         .multilineTextAlignment(.center)
                 }
 
-                UpdateCheckControls(appLanguageStore: appLanguageStore, updateChecker: updateChecker)
+                UpdateCheckButton(appLanguageStore: appLanguageStore, updateChecker: updateChecker)
 
                 informationSection(
                     title: t("Privacy"),

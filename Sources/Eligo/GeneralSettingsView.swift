@@ -151,7 +151,10 @@ struct GeneralSettingsView: View, AppLocalizing {
                             set: { updateChecker.saveAutomaticCheckChoice(enabled: $0) }
                         )
                     )
-                    UpdateCheckControls(appLanguageStore: appLanguageStore, updateChecker: updateChecker, alignment: .leading)
+                    HStack(spacing: 12) {
+                        UpdateCheckButton(appLanguageStore: appLanguageStore, updateChecker: updateChecker)
+                        UpdateCheckStatus(appLanguageStore: appLanguageStore, updateChecker: updateChecker)
+                    }
                 }
                 .padding(12)
                 .background(.quaternary.opacity(0.45), in: RoundedRectangle(cornerRadius: 8))
