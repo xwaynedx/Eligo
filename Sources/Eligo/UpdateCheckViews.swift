@@ -36,20 +36,35 @@ struct UpdateCheckControls: View, AppLocalizing {
 
             // The known release survives a failed check and a relaunch.
             // Show its version once, independently of the most recent result.
-            if case let .rateLimited(retryAt) = result, retryAt > .now {
-                TimelineView(.explicit([Date.now, retryAt])) { context in
-                    resultLabel(result, now: context.date)
+            if result != .updateAvailable {
+                ZStack(alignment: Alignment(horizontal: alignment, vertical: .top)) {
+                    // Reserve the localized failure message's wrapped height even on the first check.
+                    resultLabel(.failure(.unexpectedHTTPStatus(statusCode: 599)))
+                        .hidden()
+                        .accessibilityHidden(true)
+                    if case let .rateLimited(retryAt) = result, retryAt > .now {
+                        TimelineView(.explicit([Date.now, retryAt])) { context in
+                            resultLabel(result, now: context.date)
+                        }
+                    } else {
+                        resultLabel(result)
+                    }
                 }
-            } else if result != .updateAvailable {
-                resultLabel(result)
             }
 
             HStack(spacing: 10) {
-                Button(t(checking ? "Checking for Updates…" : "Check for Updates")) {
+                Button {
                     Task {
                         await updateChecker.checkManually { _ in resultHost.isVisible }
                     }
+                } label: {
+                    ZStack {
+                        Text(t("Checking for Updates…")).hidden().accessibilityHidden(true)
+                        Text(t(checking ? "Checking for Updates…" : "Check for Updates"))
+                    }
+                    .fixedSize()
                 }
+                .accessibilityLabel(t(checking ? "Checking for Updates…" : "Check for Updates"))
                 .disabled(checking)
 
                 if let update = updateChecker.knownUpdate {

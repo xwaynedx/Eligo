@@ -39,8 +39,10 @@ final class AboutWindowController: NSWindowController {
 
     func show() {
         guard let window else { return }
+        let opening = !window.isVisible
         applicationPresentationController.windowWillShow()
         window.makeKeyAndOrderFront(nil)
+        if opening { window.makeFirstResponder(nil) }
     }
 }
 

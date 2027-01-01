@@ -393,6 +393,20 @@ final class UpdateCheckSettingsIntegrationTests: XCTestCase {
         }
         let found = try XCTUnwrap(toggle, "toggle not found; tree:\n\(self.treeDescription(of: window))")
 
+        func updateFrames(_ title: String) async throws -> [NSRect] {
+            var frames: [NSRect] = []
+            for view in [aboutView, contentView] {
+                let button = try await control(title, in: view)
+                let frame = try XCTUnwrap(button.accessibilityFrame?())
+                XCTAssertFalse(frame.isEmpty)
+                frames.append(frame)
+            }
+            let privacy = try await element("Privacy", in: aboutView)
+            frames.append(try XCTUnwrap(privacy.accessibilityFrame?()))
+            return frames
+        }
+        let initialFrames = try await updateFrames("Check for Updates")
+
         // The real menu action starts the manual check and holds its response.
         let menu = menuController.menu
         let item = try XCTUnwrap(menu.item(withTitle: "Check for Updates…"))
@@ -403,6 +417,8 @@ final class UpdateCheckSettingsIntegrationTests: XCTestCase {
             let button = try await control("Checking for Updates…", in: view)
             XCTAssertEqual(button.isAccessibilityEnabled?(), false)
         }
+        let busyFrames = try await updateFrames("Checking for Updates…")
+        XCTAssertEqual(busyFrames, initialFrames)
 
         // Pressing the real settings toggle joins the in-flight check.
         a11yPress(found)
@@ -414,6 +430,8 @@ final class UpdateCheckSettingsIntegrationTests: XCTestCase {
         for view in [aboutView, contentView] {
             _ = try await element("Eligo is up to date", in: view)
         }
+        let resultFrames = try await updateFrames("Check for Updates")
+        XCTAssertEqual(resultFrames, initialFrames)
 
         // Send all three manual actions in the same main-actor turn, before
         // SwiftUI has a chance to disable the other two buttons.
@@ -428,6 +446,8 @@ final class UpdateCheckSettingsIntegrationTests: XCTestCase {
         try await waitForUpdateCheckerTestCondition {
             checker.inFlightCheckWaiterCount == 3 && fetcher.requestCount == 2
         }
+        let repeatedFrames = try await updateFrames("Checking for Updates…")
+        XCTAssertEqual(repeatedFrames, initialFrames)
         fetcher.finishAll(updateOutcome(statusCode: 200, body: try validReleaseBody(tag: "v0.5.0")))
         try await waitForUpdateCheckerTestCondition { checker.lastCheckResult == .updateAvailable }
         XCTAssertEqual(fetcher.requestCount, 2)
