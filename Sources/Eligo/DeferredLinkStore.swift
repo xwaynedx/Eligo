@@ -13,7 +13,13 @@ final class DeferredLinkStore {
 
     @discardableResult
     func add(_ link: IncomingLink) -> DeferredLink {
-        let deferred = DeferredLink(id: DeferredID(), link: link)
+        var latest = link
+        if let index = items.firstIndex(where: { $0.link.url.absoluteString == link.url.absoluteString }) {
+            let previous = items.remove(at: index)
+            if previous.link.mayHaveBeenOpened { latest = link.markingMayHaveBeenOpened() }
+        }
+        // A clear confirmation or menu action captured before this deferral owns only the old ID.
+        let deferred = DeferredLink(id: DeferredID(), link: latest)
         items.insert(deferred, at: 0)
         return deferred
     }

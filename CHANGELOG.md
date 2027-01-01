@@ -4,6 +4,10 @@ English | [简体中文](CHANGELOG.zh-CN.md)
 
 ## Unreleased
 
+### Changes
+
+- Deferring the same URL again moves it to the top of the list with its latest source and keeps any warning that it may already have opened.
+
 ### Fixes
 
 - Fixed a missed first click on a browser row while the full link preview was pinned.
