@@ -393,6 +393,22 @@ final class UpdateCheckSettingsIntegrationTests: XCTestCase {
         }
         let found = try XCTUnwrap(toggle, "toggle not found; tree:\n\(self.treeDescription(of: window))")
 
+        func updateFrames(_ title: String) async throws -> [NSRect] {
+            var frames: [NSRect] = []
+            for view in [aboutView, contentView] {
+                let button = try await control(title, in: view)
+                let frame = try XCTUnwrap(button.accessibilityFrame?())
+                XCTAssertFalse(frame.isEmpty)
+                frames.append(frame)
+            }
+            for label in ["Privacy", "Support", "Copy Support Info"] {
+                let item = try await element(language.text(label), in: aboutView)
+                frames.append(try XCTUnwrap(item.accessibilityFrame?()))
+            }
+            return frames
+        }
+        let initialFrames = try await updateFrames("Check for Updates")
+
         // The real menu action starts the manual check and holds its response.
         let menu = menuController.menu
         let item = try XCTUnwrap(menu.item(withTitle: "Check for Updates…"))
@@ -403,6 +419,8 @@ final class UpdateCheckSettingsIntegrationTests: XCTestCase {
             let button = try await control("Checking for Updates…", in: view)
             XCTAssertEqual(button.isAccessibilityEnabled?(), false)
         }
+        let busyFrames = try await updateFrames("Checking for Updates…")
+        XCTAssertEqual(busyFrames, initialFrames)
 
         // Pressing the real settings toggle joins the in-flight check.
         a11yPress(found)
@@ -414,6 +432,8 @@ final class UpdateCheckSettingsIntegrationTests: XCTestCase {
         for view in [aboutView, contentView] {
             _ = try await element("Eligo is up to date", in: view)
         }
+        let resultFrames = try await updateFrames("Check for Updates")
+        XCTAssertEqual(resultFrames, initialFrames)
 
         // Send all three manual actions in the same main-actor turn, before
         // SwiftUI has a chance to disable the other two buttons.
@@ -428,24 +448,81 @@ final class UpdateCheckSettingsIntegrationTests: XCTestCase {
         try await waitForUpdateCheckerTestCondition {
             checker.inFlightCheckWaiterCount == 3 && fetcher.requestCount == 2
         }
+        let repeatedFrames = try await updateFrames("Checking for Updates…")
+        XCTAssertEqual(repeatedFrames, initialFrames)
+        for view in [aboutView, contentView] {
+            _ = try await element("Eligo is up to date", in: view)
+        }
         fetcher.finishAll(updateOutcome(statusCode: 200, body: try validReleaseBody(tag: "v0.5.0")))
         try await waitForUpdateCheckerTestCondition { checker.lastCheckResult == .updateAvailable }
         XCTAssertEqual(fetcher.requestCount, 2)
         XCTAssertNotNil(menu.item(withTitle: "Update Available: 0.5.0…"))
-        for view in [aboutView, contentView] {
-            _ = try await element("Update available: 0.5.0", in: view)
-            _ = try await control("Go to Download Page", in: view)
+        let versionLabel = language.format("Version %@ (Build %@)", AppMetadata.version, AppMetadata.build)
+        func linkFrames(in view: NSView, beside label: String) async throws -> [NSRect] {
+            let link = try await control("Update available: 0.5.0", in: view, role: "AXLink")
+            let reference = try await element(label, in: view)
+            let linkFrame = try XCTUnwrap(link.accessibilityFrame?())
+            let referenceFrame = try XCTUnwrap(reference.accessibilityFrame?())
+            XCTAssertGreaterThan(linkFrame.minX, referenceFrame.maxX)
+            XCTAssertEqual(linkFrame.midY, referenceFrame.midY, accuracy: 2)
+            return [referenceFrame, linkFrame]
         }
+        let aboutLink = try await linkFrames(in: aboutView, beside: versionLabel)
+        let settingsLink = try await linkFrames(in: contentView, beside: "Check for Updates")
+        let knownFrames = try await updateFrames("Check for Updates")
+        XCTAssertEqual(knownFrames, initialFrames)
+        a11yPress(try await control("Check for Updates", in: aboutView))
+        try await waitForUpdateCheckerTestCondition { fetcher.requestCount == 3 }
+        let recheckingFrames = try await updateFrames("Checking for Updates…")
+        XCTAssertEqual(recheckingFrames, knownFrames)
+        let busyAboutLink = try await linkFrames(in: aboutView, beside: versionLabel)
+        let busySettingsLink = try await linkFrames(in: contentView, beside: "Checking for Updates…")
+        XCTAssertEqual(busyAboutLink, aboutLink)
+        XCTAssertEqual(busySettingsLink, settingsLink)
+        fetcher.finishAll(updateOutcome(statusCode: 200, body: try validReleaseBody(tag: "v0.5.0")))
+        try await waitForUpdateCheckerTestCondition { checker.lastCheckResult == .updateAvailable }
+        let checkedFrames = try await updateFrames("Check for Updates")
+        XCTAssertEqual(checkedFrames, knownFrames)
+        let checkedAboutLink = try await linkFrames(in: aboutView, beside: versionLabel)
+        let checkedSettingsLink = try await linkFrames(in: contentView, beside: "Check for Updates")
+        XCTAssertEqual(checkedAboutLink, aboutLink)
+        XCTAssertEqual(checkedSettingsLink, settingsLink)
+
+        let restored = UpdateChecker(currentVersion: "0.2.0", userDefaults: defaults, releaseFetcher: fetcher)
+        XCTAssertEqual(restored.lastCheckResult, .idle)
+        let reopened = AboutWindowController(
+            appLanguageStore: language, updateChecker: restored, applicationPresentationController: presentation
+        )
+        reopened.show()
+        _ = try await linkFrames(in: XCTUnwrap(reopened.window?.contentView), beside: versionLabel)
+        reopened.window?.close()
+
+        clock.advance(by: UpdateChecker.automaticCheckInterval + 1)
+        let background = Task { await checker.performCheck(trigger: .automatic) }
+        try await waitForUpdateCheckerTestCondition { fetcher.requestCount == 4 }
+        fetcher.finishAll(.transportFailure(.networkUnavailable))
+        let backgroundResult = try await awaitUpdateCheckerTaskResult(background)
+        XCTAssertEqual(backgroundResult, .failure(.networkUnavailable))
+        let backgroundFrames = try await updateFrames("Check for Updates")
+        XCTAssertEqual(backgroundFrames, knownFrames)
+        let retainedAbout = try await linkFrames(in: aboutView, beside: versionLabel)
+        let retainedSettings = try await linkFrames(in: contentView, beside: "Check for Updates")
+        XCTAssertEqual(retainedAbout, aboutLink)
+        XCTAssertEqual(retainedSettings, settingsLink)
 
         language.select(.simplifiedChinese)
-        _ = try await control("检查更新", in: contentView)
+        let beforeFailure = try await updateFrames("检查更新")
         a11yPress(try await control("检查更新", in: aboutView))
-        try await waitForUpdateCheckerTestCondition { fetcher.requestCount == 3 }
+        try await waitForUpdateCheckerTestCondition { fetcher.requestCount == 5 }
+        let whileChecking = try await updateFrames("正在检查更新…")
+        XCTAssertEqual(whileChecking, beforeFailure)
         fetcher.finishAll(.transportFailure(.networkUnavailable))
+        _ = try await element("检查失败（网络不可用）", in: aboutView)
+        _ = try await element("检查更新失败：网络不可用", in: contentView)
+        let afterFailure = try await updateFrames("检查更新")
+        XCTAssertEqual(afterFailure, beforeFailure)
         for view in [aboutView, contentView] {
-            _ = try await element("检查更新失败：网络不可用", in: view)
-            _ = try await element("发现新版本 0.5.0", in: view)
-            _ = try await control("前往下载页", in: view)
+            XCTAssertNil(findElement(in: view, label: "发现新版本 0.5.0"))
         }
         XCTAssertNotNil(menu.item(withTitle: "发现新版本（0.5.0）…"))
 
@@ -458,12 +535,12 @@ final class UpdateCheckSettingsIntegrationTests: XCTestCase {
             let version = "0.\(6 + index).0"
             let release = updateOutcome(statusCode: 200, body: try validReleaseBody(tag: "v" + version))
             a11yPress(try await control("检查更新", in: view))
-            try await waitForUpdateCheckerTestCondition { fetcher.requestCount == 4 + index * 2 }
+            try await waitForUpdateCheckerTestCondition { fetcher.requestCount == 6 + index * 2 }
             fetcher.finishAll(release)
             _ = try await element("发现新版本 " + version, in: view)
             clock.advance(by: UpdateChecker.automaticCheckInterval + 1)
             let automatic = Task { await checker.performCheck(trigger: .automatic) }
-            try await waitForUpdateCheckerTestCondition { fetcher.requestCount == 5 + index * 2 }
+            try await waitForUpdateCheckerTestCondition { fetcher.requestCount == 7 + index * 2 }
             fetcher.finishAll(release)
             let result = try await awaitUpdateCheckerTaskResult(automatic)
             XCTAssertEqual(result, .updateAvailable)
@@ -505,7 +582,7 @@ final class UpdateCheckSettingsIntegrationTests: XCTestCase {
         XCTAssertEqual(fetcher.requestCount, 1)
     }
 
-    func testDownloadButtonOpensPersistedReleaseThroughSystemLinkAction() async throws {
+    func testVersionLinkOpensPersistedReleaseThroughSystemLinkAction() async throws {
         let restore = enableAccessibility()
         defer { restore() }
         let (defaults, cleanup) = makeIsolatedUserDefaults()
@@ -521,7 +598,7 @@ final class UpdateCheckSettingsIntegrationTests: XCTestCase {
         XCTAssertEqual(restored.lastCheckResult, .idle)
         let language = AppLanguageStore(userDefaults: defaults, systemPreferredLanguages: ["en-US"])
         var opened: [URL] = []
-        let controls = UpdateCheckControls(appLanguageStore: language, updateChecker: restored)
+        let controls = UpdateCheckStatus(appLanguageStore: language, updateChecker: restored)
             .environment(\.openURL, OpenURLAction { url in
                 opened.append(url)
                 return .handled
@@ -531,10 +608,8 @@ final class UpdateCheckSettingsIntegrationTests: XCTestCase {
         window.makeKeyAndOrderFront(nil)
         defer { window.close() }
         let content = try XCTUnwrap(window.contentView)
-        _ = try await element("Update available: 0.5.0", in: content)
-        let button = try await element("Go to Download Page", in: content)
-        XCTAssertEqual(a11yRole(of: button), "AXButton")
-        a11yPress(button)
+        let link = try await control("Update available: 0.5.0", in: content, role: "AXLink")
+        a11yPress(link)
 
         let menu = MenuBarController(
             onOpenSettings: {}, onRescanBrowsers: {}, onHelpSetDefaultBrowser: {},

@@ -8,6 +8,7 @@ English | [简体中文](CHANGELOG.zh-CN.md)
 
 - Fixed a missed first click on a browser row while the full link preview was pinned.
 - Fixed bright corners in the shadows of the full link preview, the queued link notice, and the confirmation for clearing deferred links.
+- In Settings and About Eligo, the check button stays in place and the previous result stays visible during a recheck. If an automatic check fails, the previous result and any version link remain visible. Manual checks show the reason for a failure. About Eligo opens without focusing a control. With keyboard navigation enabled, press Tab to reach the button or the link to the release page.
 
 ## 0.4.0 — 2027-01-01
 
