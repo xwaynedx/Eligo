@@ -2,7 +2,7 @@
 
 English | [简体中文](CHANGELOG.zh-CN.md)
 
-## 0.4.0 — 2026-12-31
+## 0.4.0 — 2027-01-01
 
 ### Features
 
