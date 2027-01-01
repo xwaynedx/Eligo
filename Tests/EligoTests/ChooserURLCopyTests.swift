@@ -3,6 +3,27 @@ import XCTest
 @testable import Eligo
 
 @MainActor
+func assertRoundedPanel(_ panel: NSWindow, radius: CGFloat, file: StaticString = #filePath, line: UInt = #line) throws {
+    let view = try XCTUnwrap(panel.contentView as? NSVisualEffectView, file: file, line: line)
+    let mask = try XCTUnwrap(view.maskImage, file: file, line: line)
+    XCTAssertTrue(panel.hasShadow, file: file, line: line)
+    XCTAssertEqual(mask.size, view.bounds.size, file: file, line: line)
+    XCTAssertEqual(mask.size, panel.frame.size, file: file, line: line)
+    let image = try XCTUnwrap(NSBitmapImageRep(data: XCTUnwrap(mask.tiffRepresentation)), file: file, line: line)
+    let dx = Int(radius * CGFloat(image.pixelsWide) / mask.size.width)
+    let dy = Int(radius * CGFloat(image.pixelsHigh) / mask.size.height)
+    for x in [0, image.pixelsWide - 1] {
+        for y in [0, image.pixelsHigh - 1] {
+            let sx = x == 0 ? 1 : -1
+            let sy = y == 0 ? 1 : -1
+            XCTAssertEqual(image.colorAt(x: x, y: y)?.alphaComponent, 0, file: file, line: line)
+            XCTAssertEqual(image.colorAt(x: x + sx * dx, y: y + sy)?.alphaComponent, 1, file: file, line: line)
+            XCTAssertEqual(image.colorAt(x: x + sx, y: y + sy * dy)?.alphaComponent, 1, file: file, line: line)
+        }
+    }
+}
+
+@MainActor
 final class ChooserURLCopyTests: XCTestCase {
     func testCopyUsesOriginalFullURLWithoutChoosingOrCancelling() throws {
         let pasteboard = NSPasteboard(name: .init("EligoTests.Copy.\(UUID())"))
@@ -205,9 +226,13 @@ final class ChooserURLCopyTests: XCTestCase {
         let panel = try XCTUnwrap(window.childWindows?.first)
         XCTAssertFalse(panel.frame.intersects(expandFrame))
         XCTAssertTrue(visible.contains(panel.frame))
+        try assertRoundedPanel(panel, radius: 10)
         expand.performClick(nil)
         _ = view.handleFlagsChanged(chooserKeyEvent(keyCode: 58, characters: ""))
         XCTAssertTrue(window.childWindows?.first === panel)
+        panel.setContentSize(NSSize(width: 318, height: 117))
+        panel.contentView?.layoutSubtreeIfNeeded()
+        try assertRoundedPanel(panel, radius: 10)
     }
 
     func testLongBrowserNameFitsItsUncappedNormalOnlyRow() throws {

@@ -2,6 +2,12 @@
 
 English | [简体中文](CHANGELOG.zh-CN.md)
 
+## Unreleased
+
+### Fixes
+
+- Fixed bright corners in the shadows of the full link preview, the queued link notice, and the confirmation for clearing deferred links.
+
 ## 0.4.0 — 2027-01-01
 
 ### Features
