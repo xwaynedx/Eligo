@@ -17,64 +17,80 @@ struct AutomaticUpdateCheckToggle: View, AppLocalizing {
     }
 }
 
-struct UpdateCheckControls: View, AppLocalizing {
+struct UpdateCheckButton: View, AppLocalizing {
     @ObservedObject var appLanguageStore: AppLanguageStore
     @ObservedObject var updateChecker: UpdateChecker
-    var alignment: HorizontalAlignment = .center
-    @Environment(\.openURL) private var openURL
     @State private var resultHost = UpdateResultAnchor.Host()
 
     var body: some View {
-        let result = updateChecker.lastCheckResult
-        let checking = result == .checking
-        VStack(alignment: alignment, spacing: 8) {
-            if let version = appLanguageStore.updateCheckResultMessage(
-                for: .updateAvailable, knownUpdate: updateChecker.knownUpdate
-            ) {
-                Text(version).fontWeight(.medium)
+        let checking = updateChecker.lastCheckResult == .checking
+        let title = t(checking ? "Checking for Updates…" : "Check for Updates")
+        Button {
+            Task {
+                await updateChecker.checkManually { _ in resultHost.isVisible }
             }
-
-            // The known release survives a failed check and a relaunch.
-            // Show its version once, independently of the most recent result.
-            if case let .rateLimited(retryAt) = result, retryAt > .now {
-                TimelineView(.explicit([Date.now, retryAt])) { context in
-                    resultLabel(result, now: context.date)
-                }
-            } else if result != .updateAvailable {
-                resultLabel(result)
+        } label: {
+            ZStack {
+                Text(t("Checking for Updates…")).hidden().accessibilityHidden(true)
+                Text(title)
             }
-
-            HStack(spacing: 10) {
-                Button(t(checking ? "Checking for Updates…" : "Check for Updates")) {
-                    Task {
-                        await updateChecker.checkManually { _ in resultHost.isVisible }
-                    }
-                }
-                .disabled(checking)
-
-                if let update = updateChecker.knownUpdate {
-                    Button(t("Go to Download Page")) {
-                        updateChecker.acknowledgeUpdate(update)
-                        openURL(update.releasePageURL)
-                    }
-                }
-            }
+            .fixedSize()
         }
+        .accessibilityLabel(title)
+        .disabled(checking)
         .background {
             UpdateResultAnchor(host: resultHost)
                 .allowsHitTesting(false)
                 .accessibilityHidden(true)
         }
     }
+}
 
-    @ViewBuilder private func resultLabel(_ result: UpdateCheckResult, now: Date = Date()) -> some View {
-        if let message = appLanguageStore.updateCheckResultMessage(
-            for: result, knownUpdate: updateChecker.knownUpdate, now: now
-        ) {
-            Text(message)
-                .font(.callout)
-                .foregroundStyle(.secondary)
-                .fixedSize(horizontal: false, vertical: true)
+struct UpdateCheckStatus: View {
+    @ObservedObject var appLanguageStore: AppLanguageStore
+    @ObservedObject var updateChecker: UpdateChecker
+    var compact = false
+    @Environment(\.openURL) private var openURL
+    @Environment(\.colorScheme) private var colorScheme
+    @FocusState private var versionFocused: Bool
+    @State private var expiredRetry: Date?
+
+    var body: some View {
+        let display = updateChecker.windowResult
+        let update = updateChecker.knownUpdate
+        if let message = appLanguageStore.updateCheckResultMessage(for: display, knownUpdate: update) {
+            HStack(spacing: 7) {
+                if compact {
+                    Text("·").foregroundStyle(.secondary).accessibilityHidden(true)
+                }
+                if display == .updateAvailable, let update {
+                    Button(message + " ↗") {
+                        updateChecker.acknowledgeUpdate(update)
+                        openURL(update.releasePageURL)
+                    }
+                    .buttonStyle(.link)
+                    .accessibilityLabel(message)
+                    .focused($versionFocused)
+                    .keyboardShortcut(versionFocused ? .defaultAction : nil)
+                } else if case let .failure(reason) = display {
+                    Text(compact ? appLanguageStore.shortUpdateFailure(reason) : message)
+                        .foregroundStyle(colorScheme == .dark
+                            ? Color(red: 1, green: 0.54, blue: 0.51)
+                            : Color(red: 0.69, green: 0.17, blue: 0.17))
+                } else if case let .rateLimited(retryAt) = display {
+                    Text(expiredRetry == retryAt ? appLanguageStore.text("Too many requests. Try again now.") : message)
+                        .foregroundStyle(.secondary)
+                        .task(id: retryAt) {
+                            let delay = retryAt.timeIntervalSinceNow
+                            if delay > 0 { try? await Task.sleep(for: .seconds(delay)) }
+                            if !Task.isCancelled { expiredRetry = retryAt }
+                        }
+                } else {
+                    Text(message).foregroundStyle(.secondary)
+                }
+            }
+            .font(.callout)
+            .lineLimit(1)
         }
     }
 }
@@ -132,6 +148,23 @@ extension AppLanguageStore {
                 reason = "\n" + reason
             }
             return format("Could not check for updates: %@", reason)
+        }
+    }
+
+    func shortUpdateFailure(_ failure: UpdateCheckFailure) -> String {
+        switch failure {
+        case .unexpectedHTTPStatus(let code), .serverError(let code):
+            return format("Check failed (HTTP %ld)", code)
+        case .networkUnavailable:
+            return text("Check failed (network unavailable)")
+        case .timeout:
+            return text("Update check timed out")
+        case .cancelled:
+            return text("Update check cancelled")
+        case .invalidResponse:
+            return text("Check failed (invalid response)")
+        case .invalidCurrentVersion:
+            return text("Check failed (invalid app version)")
         }
     }
 

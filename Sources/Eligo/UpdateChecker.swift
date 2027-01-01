@@ -179,7 +179,8 @@ final class SharedUpdateCheck: @unchecked Sendable {
     private var waiters: [UUID: WaiterState] = [:]
     private var cancelledWaiterIDs: Set<UUID> = []
     private var result: UpdateCheckResult?
-    private var cancellationRequested = false
+    private var cancelledBy: UpdateCheckTrigger?
+    private var cancellationRequested: Bool { cancelledBy != nil }
     private var commitStarted = false
 
     var waiterCount: Int {
@@ -212,6 +213,13 @@ final class SharedUpdateCheck: @unchecked Sendable {
 
     var hasAutomaticWaiter: Bool {
         lock.withLock { waiters.values.contains { !$0.isCancelled && $0.trigger == .automatic } }
+    }
+
+    var hasManualRequest: Bool {
+        lock.withLock {
+            // The final caller can leave before the cancelled operation returns.
+            cancelledBy == .manual || waiters.values.contains { !$0.isCancelled && $0.trigger == .manual }
+        }
     }
 
     func addWaiter(trigger: UpdateCheckTrigger) -> UUID? {
@@ -294,7 +302,7 @@ final class SharedUpdateCheck: @unchecked Sendable {
             if hasActiveWaiters {
                 return (continuation, nil)
             }
-            cancellationRequested = true
+            cancelledBy = waiter.trigger
             return (continuation, operation)
         }
         continuation?.resume(returning: .failure(.cancelled))
@@ -412,6 +420,8 @@ final class UpdateChecker: ObservableObject {
 
     @Published private(set) var knownUpdate: KnownUpdate?
     @Published private(set) var lastCheckResult: UpdateCheckResult
+    // Shared by both windows, including windows opened during a check.
+    @Published private(set) var windowResult: UpdateCheckResult
     @Published private(set) var automaticChecksEnabled: Bool
     @Published private(set) var hasUserMadeAutomaticCheckChoice: Bool
     @Published private(set) var pendingAutomaticReminder: KnownUpdate?
@@ -476,6 +486,7 @@ final class UpdateChecker: ObservableObject {
         persistedState = loadedState
         knownUpdate = restoredKnownUpdate
         lastCheckResult = .idle
+        windowResult = restoredKnownUpdate == nil ? .idle : .updateAvailable
         automaticChecksEnabled = loadedState.automaticChecksEnabled
         hasUserMadeAutomaticCheckChoice = loadedState.hasUserMadeAutomaticCheckChoice
 
@@ -581,14 +592,14 @@ final class UpdateChecker: ObservableObject {
         case .manual:
             if let retryAt = activeRateLimit(at: now()) {
                 let result = UpdateCheckResult.rateLimited(retryAt: retryAt)
-                lastCheckResult = result
+                recordResult(result, manual: true)
                 return result
             }
         }
 
         guard let currentVersion = ReleaseVersion(tag: currentVersion) else {
             let result = UpdateCheckResult.failure(.invalidCurrentVersion)
-            lastCheckResult = result
+            recordResult(result, manual: trigger == .manual)
             return result
         }
 
@@ -637,10 +648,22 @@ final class UpdateChecker: ObservableObject {
         return result
     }
 
+    private func recordResult(_ result: UpdateCheckResult, manual: Bool) {
+        lastCheckResult = result
+        // A background failure says nothing about the previously displayed release.
+        switch result {
+        case .failure, .rateLimited:
+            guard manual else { return }
+        default:
+            break
+        }
+        windowResult = result
+    }
+
     private func finishInFlight(result: UpdateCheckResult, for check: SharedUpdateCheck) {
         guard inFlightCheck === check else { return }
         inFlightCheck = nil
-        lastCheckResult = result
+        recordResult(result, manual: check.hasManualRequest)
         if result == .updateAvailable, let knownUpdate, let version = ReleaseVersion(tag: knownUpdate.tag) {
             let previous = automaticReminderCandidate.flatMap { ReleaseVersion(tag: $0.tag) }
             if automaticChecksEnabled, check.hasAutomaticWaiter || previous == version,

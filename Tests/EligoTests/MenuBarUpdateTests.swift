@@ -311,6 +311,27 @@ final class MenuBarUpdateTests: XCTestCase {
         }
     }
 
+    func testAboutFailuresStandAloneInBothLanguages() {
+        let (defaults, cleanup) = makeIsolatedUserDefaults()
+        defer { cleanup() }
+        let language = AppLanguageStore(userDefaults: defaults, systemPreferredLanguages: ["en-US"])
+        let cases: [(UpdateCheckFailure, String, String)] = [
+            (.networkUnavailable, "Check failed (network unavailable)", "检查失败（网络不可用）"),
+            (.timeout, "Update check timed out", "检查更新超时"),
+            (.cancelled, "Update check cancelled", "检查更新已取消"),
+            (.invalidResponse, "Check failed (invalid response)", "检查失败（响应无效）"),
+            (.serverError(statusCode: 503), "Check failed (HTTP 503)", "检查失败（HTTP 503）"),
+            (.unexpectedHTTPStatus(statusCode: 302), "Check failed (HTTP 302)", "检查失败（HTTP 302）"),
+            (.invalidCurrentVersion, "Check failed (invalid app version)", "检查失败（当前版本号无效）")
+        ]
+        for (failure, english, chinese) in cases {
+            language.select(.english)
+            XCTAssertEqual(language.shortUpdateFailure(failure), english)
+            language.select(.simplifiedChinese)
+            XCTAssertEqual(language.shortUpdateFailure(failure), chinese)
+        }
+    }
+
     func testResultMessagesCoverEveryOutcomeInBothLanguages() async throws {
         let (checker, _, cleanup) = makeChecker(outcomes: [try updateAvailableOutcome()])
         defer { cleanup() }
