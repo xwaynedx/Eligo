@@ -540,7 +540,20 @@ final class ChooserKeyboardFocusTests: XCTestCase {
             with: .leftMouseDown, location: center, modifierFlags: [], timestamp: mouse.now + 1,
             windowNumber: pinned.panel.windowNumber, context: nil, eventNumber: 1, clickCount: 1, pressure: 1
         ))
+        // A synthetic click can still reach the row in a foreground test host.
+        // Observe key status at hit testing, before AppKit handles activation.
+        final class FocusProbe: NSView {
+            var wasKeyAtFirstHit: Bool?
+
+            override func hitTest(_ point: NSPoint) -> NSView? {
+                if wasKeyAtFirstHit == nil { wasKeyAtFirstHit = window?.isKeyWindow }
+                return nil
+            }
+        }
+        let probe = FocusProbe(frame: row.bounds)
+        row.addSubview(probe)
         pinned.panel.sendEvent(click)
+        XCTAssertEqual(probe.wasKeyAtFirstHit, true)
         XCTAssertFalse(pinned.panel.isVisible)
         let destination = OpenDestinationID(browserID: browsers[0].id, mode: .normal)
         XCTAssertEqual(completed, [nil, nil, destination, destination])
