@@ -15,6 +15,8 @@ TESTS = (
      'testMenuRecallsTheFrontmostNestedPasteSheetAndPreservesItsDraft'),
     ('EligoTests.ChooserKeyboardFocusTests',
      'testReopenedForegroundPanelStartsAtChooserAndTabsToCopy'),
+    ('EligoTests.ChooserKeyboardFocusTests',
+     'testOutsideClickFadeWithoutSuccessorDoesNotPromoteSettings'),
 )
 
 HOST = r'''
