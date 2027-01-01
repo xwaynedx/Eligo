@@ -84,7 +84,7 @@ Settings is divided into General, Browsers, and Rules. General brings together r
 - macOS 15.0 or later on an Apple silicon or Intel Mac.
 - At least one browser that handles HTTP or HTTPS links.
 
-We tested upgrading to Eligo 0.3.0 and reinstalling it on an Apple silicon Mac running macOS 26.4. We tested a 0.4.0 release candidate in a macOS 26.6.2 virtual machine. The universal build targets macOS 15 and Intel Macs. Installation on those configurations still needs testing on real hardware.
+On an Apple silicon Mac running macOS 26.4, we tested upgrading from Eligo 0.3.0 to 0.4.0. On the same Mac, we tested the full link preview, browser chooser, and update controls in a separate 0.4.1 test build. We also checked rounded corners, shadows, and keyboard focus in a macOS 26.6.2 virtual machine. The universal build targets macOS 15 and Intel Macs. Installation on those configurations still needs testing on real hardware.
 
 ## Install
 
