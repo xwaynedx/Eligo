@@ -223,20 +223,59 @@ final class URLRouterTests: XCTestCase {
         XCTAssertEqual(received, urls)
     }
 
-    func testDeferredLinksAreNewestFirstAndRepeatedURLsStayIndependent() throws {
+    func testDeferredLinksMoveRepeatedURLToFrontWithNewIDLatestSourceAndStickyWarning() throws {
         let router = URLRouter()
         let url = URL(string: "https://example.com/repeated")!
         let source = LinkSource.app(AppSender(name: "Sender", bundleIdentifier: "test.sender", appURL: nil))
-
-        let first = router.deferLink(IncomingLink(url: url, source: source))
+        var requests: [RoutingRequest] = []
+        router.setHandler { requests.append($0) }
+        let first = router.deferLink(IncomingLink(url: url, source: .unknown, mayHaveBeenOpened: true))
+        let other = router.deferLink(IncomingLink(url: URL(string: "https://example.com/other")!))
         let second = router.deferLink(IncomingLink(url: url, source: source))
 
-        XCTAssertEqual(router.deferredLinkStore.items.map(\.id), [second.id, first.id])
+        XCTAssertEqual(router.deferredLinkStore.items.map(\.id), [second.id, other.id])
         XCTAssertNotEqual(first.id, second.id)
         XCTAssertEqual(router.deferredLinkStore.items.map(\.link), [
-            IncomingLink(url: url, source: source),
-            IncomingLink(url: url, source: source)
+            IncomingLink(url: url, source: source, mayHaveBeenOpened: true), other.link
         ])
+        XCTAssertFalse(router.recallDeferredLink(id: first.id))
+        XCTAssertTrue(router.recallDeferredLink(id: second.id))
+        let recall = try XCTUnwrap(requests.first)
+        XCTAssertTrue(recall.explicitDecisionRequired)
+        XCTAssertEqual(recall.link, second.link)
+        XCTAssertTrue(recall.link.mayHaveBeenOpened)
+        XCTAssertEqual(router.deferredLinkStore.items, [other])
+    }
+
+    func testDeferredIdentityIncludesExactQueryFragmentAndLocalFileURL() throws {
+        let router = URLRouter()
+        let addresses = ["https://example.com/?q=1#a", "https://example.com/?q=2#a",
+                         "https://example.com/?q=1#b", "https://example.com/?q=%31#a",
+                         "file:///tmp/page.html#first", "file:///tmp/page.html#last"]
+        for address in addresses {
+            let link = IncomingLink(url: try XCTUnwrap(URL(string: address)))
+            let first = router.deferLink(link)
+            let latest = router.deferLink(link.markingMayHaveBeenOpened())
+            XCTAssertNotEqual(latest.id, first.id)
+            XCTAssertTrue(latest.link.mayHaveBeenOpened)
+            XCTAssertFalse(router.deferredLinkStore.contains(first.id))
+        }
+        XCTAssertEqual(router.deferredLinkStore.items.map { $0.link.url.absoluteString }, Array(addresses.reversed()))
+    }
+
+    func testRoutingTheSameURLKeepsTheDeferredEntryAndBothLiveRequests() throws {
+        let router = URLRouter()
+        let link = IncomingLink(url: URL(string: "https://example.com/repeated")!)
+        let deferred = router.deferLink(link)
+        var requests: [RoutingRequest] = []
+        router.setHandler { requests.append($0) }
+        router.route(link)
+        router.route(link)
+        XCTAssertEqual(router.pendingCount, 1)
+        try XCTUnwrap(requests.first).finish()
+        XCTAssertEqual(requests.map(\.link), [link, link])
+        requests.last?.finish()
+        XCTAssertEqual(router.deferredLinkStore.items, [deferred])
     }
 
     func testRecallConsumesDeferredIDAndStartsExplicitDecisionRequestSynchronously() throws {

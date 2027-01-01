@@ -4,6 +4,10 @@ English | [简体中文](CHANGELOG.zh-CN.md)
 
 ## Unreleased
 
+### Changes
+
+- Deferring the same URL again moves it to the top of the list with its latest source and keeps any warning that it may already have opened.
+
 ### Fixes
 
 - Fixed bright corners in the shadows of the full link preview, the queued link notice, and the confirmation for clearing deferred links.

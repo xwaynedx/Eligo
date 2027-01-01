@@ -54,7 +54,7 @@ final class MenuBarDeferredLinkTests: XCTestCase {
         var requests: [RoutingRequest] = []
         router.setHandler { requests.append($0) }
         let first = router.deferLink(IncomingLink(url: URL(string: "https://example.com/first")!))
-        let duplicate = router.deferLink(first.link)
+        let second = router.deferLink(IncomingLink(url: URL(string: "https://example.com/second")!))
         for index in 2..<10 {
             router.deferLink(IncomingLink(url: URL(fileURLWithPath: "/tmp/\(index).html")))
         }
@@ -73,22 +73,41 @@ final class MenuBarDeferredLinkTests: XCTestCase {
         let earlierRows = deferredItems(in: older)
         XCTAssertEqual(rows.count, 10)
         XCTAssertEqual(rows.first?.title, "example.com/latest — Unknown source")
-        XCTAssertEqual(earlierRows.map(\.title), Array(repeating: "example.com/first — Unknown source", count: 2))
+        XCTAssertEqual(earlierRows.map(\.title), ["example.com/second — Unknown source", "example.com/first — Unknown source"])
         XCTAssertEqual((rows + earlierRows).compactMap { $0.representedObject as? DeferredID }, router.deferredLinkStore.items.map(\.id))
-        XCTAssertEqual(earlierRows.first?.toolTip, first.link.url.absoluteString)
+        XCTAssertEqual(earlierRows.map(\.toolTip), [second.link.url.absoluteString, first.link.url.absoluteString])
         XCTAssertNotNil(menu.item(withTitle: "12 links waiting"))
 
         older.performActionForItem(at: 0)
         let request = try XCTUnwrap(requests.first)
         XCTAssertTrue(request.explicitDecisionRequired)
-        XCTAssertEqual(request.link, duplicate.link)
-        XCTAssertFalse(router.deferredLinkStore.contains(duplicate.id))
+        XCTAssertEqual(request.link, second.link)
+        XCTAssertFalse(router.deferredLinkStore.contains(second.id))
         XCTAssertTrue(router.deferredLinkStore.contains(first.id))
         let remaining = try XCTUnwrap(menu.item(withTitle: "1 Earlier Link")?.submenu)
         remaining.update()
         XCTAssertFalse(try XCTUnwrap(remaining.items.first).isEnabled)
         request.finish()
         XCTAssertTrue(try XCTUnwrap(menu.item(withTitle: "1 Earlier Link")?.submenu?.items.first).isEnabled)
+    }
+
+    func testRepeatedEarlierURLReturnsToTopWithNewestSourceAndSameCount() throws {
+        let router = URLRouter()
+        let url = URL(string: "https://example.com/item")!
+        let first = router.deferLink(IncomingLink(url: url, source: .app(AppSender(name: "Mail", bundleIdentifier: nil, appURL: nil))))
+        for n in 0..<10 {
+            router.deferLink(IncomingLink(url: URL(string: "https://example.com/\(n)")!))
+        }
+        let controller = makeController(router: router)
+        let menu = controller.menu
+        XCTAssertEqual(menu.item(withTitle: "1 Earlier Link")?.submenu?.items.first?.representedObject as? DeferredID, first.id)
+        let latest = router.deferLink(IncomingLink(url: url, source: .app(AppSender(name: "Notes", bundleIdentifier: nil, appURL: nil))))
+        XCTAssertEqual(deferredItems(in: menu).count, 10)
+        XCTAssertEqual(deferredItems(in: menu).first?.title, "example.com/item — Notes")
+        XCTAssertEqual(deferredItems(in: menu).first?.representedObject as? DeferredID, latest.id)
+        XCTAssertFalse(router.deferredLinkStore.contains(first.id))
+        XCTAssertNotNil(menu.item(withTitle: "11 links waiting"))
+        XCTAssertEqual(menu.item(withTitle: "1 Earlier Link")?.submenu?.items.first?.toolTip, "https://example.com/0")
     }
 
     func testQueueAndClearPanelsUseTheirOwnRoundedMasksInBothLanguages() throws {
@@ -165,8 +184,9 @@ final class MenuBarDeferredLinkTests: XCTestCase {
         let router = URLRouter()
         router.setHandler { $0.finish() }
         let link = IncomingLink(url: URL(string: "https://example.com/repeated")!)
+        let other = IncomingLink(url: URL(string: "https://example.com/other")!)
         router.deferLink(link)
-        router.deferLink(link)
+        router.deferLink(other)
         var prompts: [LinkMenuPanel] = []
         let controller = makeController(router: router) { prompts.append($0) }
         let menu = controller.menu
@@ -188,12 +208,14 @@ final class MenuBarDeferredLinkTests: XCTestCase {
         XCTAssertEqual(refreshed.heading.stringValue, "Clear 1 deferred link?")
         original.buttons[1].performClick(nil)
         XCTAssertTrue(controller.isMenuInteraction(in: refreshed, at: .zero))
-        let second = router.deferLink(link)
+        let second = router.deferLink(other)
         let latest = try requestClear()
         XCTAssertEqual(latest.heading.stringValue, "Clear 2 deferred links?")
         refreshed.buttons[1].performClick(nil)
         XCTAssertEqual(router.deferredLinkStore.items, [second, first])
         let later = router.deferLink(link)
+        XCTAssertNotEqual(later.id, first.id)
+        XCTAssertEqual(router.deferredLinkStore.items, [later, second])
         latest.buttons[1].performClick(nil)
         XCTAssertEqual(router.deferredLinkStore.items, [later])
     }
@@ -201,7 +223,7 @@ final class MenuBarDeferredLinkTests: XCTestCase {
     func testClearRequiresConfirmationAndOnlyRemovesTheDisplayedDeferredLinks() throws {
         let router = URLRouter()
         let repeated = IncomingLink(url: URL(string: "https://example.com/deferred")!)
-        for _ in 0..<12 { router.deferLink(repeated) }
+        for n in 0..<12 { router.deferLink(IncomingLink(url: URL(string: "https://example.com/\(n)")!)) }
         let original = router.deferredLinkStore.items
         var requests: [RoutingRequest] = []
         router.setHandler { requests.append($0) }
