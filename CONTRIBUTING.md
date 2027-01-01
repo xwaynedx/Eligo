@@ -46,7 +46,7 @@ The script tests use temporary repositories and command stubs for installation, 
 
 - Bugs and feature requests go to [GitHub Issues](https://github.com/xwaynedx/Eligo/issues). For bugs, use the bug report template and include the Support Info it asks for.
 - Pull requests are welcome. Keep them focused. GitHub Actions always runs static checks and workflow lint on Linux.
-- Pull requests and pushes to `main` skip both macOS jobs only when all changes are in `docs/`, `site/`, or the root files `README.md`, `README.zh-CN.md`, `CONTRIBUTING.md`, `SECURITY.md`, `CONTEXT.md`, and `AGENTS.md`. Changes to either changelog run both jobs.
+- Pull requests and pushes to `main` skip both macOS jobs only when all changes are in `docs/`, `site/`, or the root files `README.md`, `README.zh-CN.md`, `CHANGELOG.md`, `CHANGELOG.zh-CN.md`, `CONTRIBUTING.md`, `SECURITY.md`, `CONTEXT.md`, and `AGENTS.md`.
 - Intel macOS 15 (Xcode 16.4) and Apple Silicon macOS 26 (Xcode 26.6) run the debug build, Swift tests, foreground AppKit tests, and routing recovery CLI checks. On pull requests, only macOS 26 runs `Build Universal Release` and `Test local build and installation scripts`. When macOS jobs run on pushes to `main`, both systems run all steps. Manual CI runs and release tags (`v*`) always run the full suite.
 - Each job has a 30-minute limit. New PR runs cancel older runs for that PR. Main and manual runs remain independent. Toolchain, build, test, and static-check logs are retained as artifacts for 90 days. Missing logs fail the upload step. The maintainer also archives release acceptance logs.
 - Security issues are not public issues — see [SECURITY.md](SECURITY.md).
