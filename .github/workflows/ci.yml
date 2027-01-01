@@ -38,9 +38,10 @@ jobs:
         env:
           BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
         run: |
-          # Compare the PR merge result with its base, or the whole push. Changelogs require both Macs.
+          # Compare the PR merge result with its base, or the whole push.
           if git diff --quiet --no-renames "$BASE_SHA" "$GITHUB_SHA" -- . \
               ':!README.md' ':!README.zh-CN.md' ':!CONTRIBUTING.md' ':!SECURITY.md' \
+              ':!CHANGELOG.md' ':!CHANGELOG.zh-CN.md' \
               ':!CONTEXT.md' ':!AGENTS.md' ':!docs/' ':!site/'; then
             echo 'docs_only=true' >> "$GITHUB_OUTPUT"
             echo 'Only documentation or website files changed. Both macOS jobs were skipped.' >> "$GITHUB_STEP_SUMMARY"
