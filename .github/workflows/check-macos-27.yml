@@ -1,0 +1,143 @@
+name: macOS 27 chooser and warm Chrome
+on:
+  push:
+    branches: [verify-macos-27-31fc0d8]
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    runs-on: xcode-27
+    timeout-minutes: 16
+    defaults:
+      run:
+        shell: bash
+    env:
+      CANDIDATE: 31fc0d8c5496cb3d54c93909cddb8254ad94a81c
+      PREVIOUS: b2b86a6139200f5eb8227f6face6c2f04b19ef0f
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Build the candidate with the two test entry points
+        id: build
+        run: |
+          [[ "$GITHUB_ACTIONS" == true && "$RUNNER_ENVIRONMENT" == github-hosted ]]
+          mkdir -p "$RUNNER_TEMP/mac27/0.4.1"
+          exec > >(tee "$RUNNER_TEMP/mac27/0.4.1/build.log") 2>&1
+          [[ $(git rev-parse HEAD^) == "$CANDIDATE" && $(cat VERSION) == 0.4.1 ]]
+          git diff --exit-code "$CANDIDATE" HEAD -- . ':!.github/mac27/' ':!.github/workflows/check-macos-27.yml'
+          sw_vers
+          xcodebuild -version
+          echo "::notice title=Runtime::macOS $(sw_vers -productVersion) / $(sw_vers -buildVersion) / $(uname -m) / main $CANDIDATE / test $GITHUB_SHA"
+          [[ $(sw_vers -productVersion) == 27.* ]]
+          python3 -u .github/mac27/check.py build
+      - name: Check chooser above another full-screen app and Esc on the same Space
+        id: fullscreen
+        run: python3 -u .github/mac27/check.py fullscreen 2>&1 | tee "$RUNNER_TEMP/mac27/0.4.1/fullscreen.log"
+      - name: Install signed stable Chrome on the disposable GitHub runner
+        id: install
+        if: ${{ !cancelled() && steps.build.outcome == 'success' }}
+        timeout-minutes: 4
+        run: |
+          [[ "$GITHUB_ACTIONS" == true && "$RUNNER_ENVIRONMENT" == github-hosted ]]
+          exec > >(tee "$RUNNER_TEMP/mac27/0.4.1/install.log") 2>&1
+          app="/Applications/Google Chrome.app"
+          pkg="$RUNNER_TEMP/GoogleChrome.pkg"
+          if [[ -d "$app" ]]; then
+            echo "Image Chrome: $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")"
+          fi
+          curl --proto '=https' --proto-redir '=https' -fsSL --max-time 120 \
+            https://dl.google.com/chrome/mac/universal/stable/gcem/GoogleChrome.pkg -o "$pkg"
+          pkgutil --check-signature "$pkg" | tee "$RUNNER_TEMP/chrome-signature.txt"
+          grep -F 'Developer ID Installer: Google LLC (EQHXZ8M8AV)' "$RUNNER_TEMP/chrome-signature.txt"
+          spctl --assess --type install --verbose=2 "$pkg"
+          # Keep the image's Homebrew copy separate from the fresh installation.
+          if [[ -d "$app" ]]; then
+            sudo -n mv "$app" "$RUNNER_TEMP/Chrome.homebrew"
+          fi
+          sudo -n /usr/sbin/installer -pkg "$pkg" -target /
+          codesign --verify --strict -R='anchor apple generic and identifier "com.google.Chrome" and certificate leaf[subject.OU] = "EQHXZ8M8AV"' "$app"
+          echo "::notice title=Chrome package::Google Chrome $(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")"
+      - name: Check menu recall and Private in an existing background Chrome
+        id: chrome
+        if: ${{ !cancelled() && steps.install.outcome == 'success' }}
+        timeout-minutes: 3
+        run: python3 -u .github/mac27/check.py chrome 2>&1 | tee "$RUNNER_TEMP/mac27/0.4.1/chrome.log"
+      - name: Prepare 0.4.0 on this runner only for failures after setup
+        id: compare
+        if: ${{ !cancelled() && (steps.fullscreen.outcome == 'failure' || steps.chrome.outcome == 'failure') }}
+        env:
+          FULL: ${{ steps.fullscreen.outcome }}
+          CHROME: ${{ steps.chrome.outcome }}
+        run: |
+          failed=false
+          for suite in fullscreen chrome; do
+            if [[ "$suite" == fullscreen ]]; then
+              [[ "$FULL" == failure ]] || continue
+              marker=source-id
+            else
+              [[ "$CHROME" == failure ]] || continue
+              marker=warm-background
+            fi
+            if [[ -s "$RUNNER_TEMP/mac27/0.4.1/$suite/evidence/$marker" ]]; then
+              echo "$suite=yes" >> "$GITHUB_OUTPUT"
+              failed=true
+            else
+              echo "::warning title=$suite NOT TESTED::Precondition not established"
+            fi
+          done
+          [[ $failed == true ]] || exit 0
+          mkdir -p "$RUNNER_TEMP/previous" "$RUNNER_TEMP/mac27/0.4.0"
+          exec > >(tee "$RUNNER_TEMP/mac27/0.4.0/build.log") 2>&1
+          [[ $(git rev-parse 'v0.4.0^{commit}') == "$PREVIOUS" ]]
+          git archive "$PREVIOUS" -- Sources/Eligo Resources/Info.plist VERSION | tar -x -C "$RUNNER_TEMP/previous"
+          [[ $(cat "$RUNNER_TEMP/previous/VERSION") == 0.4.0 ]]
+          echo "::notice title=Control::0.4.0 $PREVIOUS on macOS $(sw_vers -productVersion)"
+          TEST_SOURCE="$RUNNER_TEMP/previous" python3 -u .github/mac27/check.py build
+      - name: Compare full-screen cancellation on 0.4.0
+        if: ${{ !cancelled() && steps.compare.outcome == 'success' && steps.compare.outputs.fullscreen == 'yes' }}
+        run: |
+          TEST_SOURCE="$RUNNER_TEMP/previous" python3 -u .github/mac27/check.py fullscreen 2>&1 | tee "$RUNNER_TEMP/mac27/0.4.0/fullscreen.log"
+      - name: Compare Chrome recall on 0.4.0 with the same installed Chrome
+        if: ${{ !cancelled() && steps.compare.outcome == 'success' && steps.compare.outputs.chrome == 'yes' }}
+        run: |
+          [[ "$RUNNER_ENVIRONMENT" == github-hosted ]]
+          swift -e '
+            import AppKit
+            let apps = NSRunningApplication.runningApplications(withBundleIdentifier: "com.google.Chrome")
+            for app in apps { app.terminate() }
+            let until = Date().addingTimeInterval(10)
+            while apps.contains(where: { !$0.isTerminated }) && Date() < until { RunLoop.current.run(until: Date().addingTimeInterval(0.1)) }
+            if apps.contains(where: { !$0.isTerminated }) { exit(1) }'
+          TEST_SOURCE="$RUNNER_TEMP/previous" python3 -u .github/mac27/check.py chrome 2>&1 | tee "$RUNNER_TEMP/mac27/0.4.0/chrome.log"
+      - name: Save screenshots and test evidence
+        id: evidence
+        if: always()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: macOS-27-31fc0d8
+          path: |
+            ${{ runner.temp }}/mac27/*/*.log
+            ${{ runner.temp }}/mac27/*/*/evidence/
+          retention-days: 30
+          if-no-files-found: error
+      - name: Report the actual results and runtime
+        if: always()
+        env:
+          ARTIFACT_URL: ${{ steps.evidence.outputs.artifact-url }}
+        run: |
+          echo "::notice title=Evidence::$ARTIFACT_URL"
+          echo "macOS $(sw_vers -productVersion) ($(sw_vers -buildVersion)) · $CANDIDATE · [Screenshots and logs]($ARTIFACT_URL)" >> "$GITHUB_STEP_SUMMARY"
+          for dir in "$RUNNER_TEMP"/mac27/*/*/evidence; do
+            test -d "$dir" || continue
+            suite=$(basename "$(dirname "$dir")")
+            version=$(basename "$(dirname "$(dirname "$dir")")")
+            for key in complete failed no-fullscreen pixels warm-background; do
+              if test -s "$dir/$key"; then
+                echo "- $version $suite ($key) $(cat "$dir/$key")" >> "$GITHUB_STEP_SUMMARY"
+              fi
+            done
+          done
